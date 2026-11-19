@@ -18,8 +18,8 @@
  * Finance desk — "a float or purchase request for your department" (2026-11-17)
  *   Each department's float and purchase requests are followed by named Finance
  *   staff (FINANCE_DESK below): one message when a request is raised, and one
- *   when it reaches Finance. To the department's Finance officer(s), copied to
- *   Bryne Nhendere and Abraham Zvinoitavamwe. Switch off with
+ *   when it reaches Finance. To the department's Finance officer(s), no CC
+ *   (copies to Bryne and Abraham stopped 2026-11-19). Switch off with
  *   FINANCE_DESK_EMAILS=off in .env.
  *
  * Requesters — "your request was decided"
@@ -54,9 +54,11 @@ const KINDS = {
  * Finance staff who follow each department's float and purchase requests, by
  * user id (ids, not addresses, so a changed email follows the account).
  *   CPJS → Chenai Chitumba          HSD → Patience Kasirori, Sean Mkosana
- *   AHR  → Tatenda Muchena          all copied to Bryne Nhendere and Abraham Zvinoitavamwe
+ *   AHR  → Tatenda Muchena
+ * No CC: Bryne Nhendere and Abraham Zvinoitavamwe were copied until 2026-11-19,
+ * when the user asked for those copies to stop.
  */
-const FINANCE_DESK_CC = [87, 88];
+const FINANCE_DESK_CC = [];
 const FINANCE_DESK = {
   CPJS: { to: [150], cc: FINANCE_DESK_CC },
   HSD: { to: [145, 90], cc: FINANCE_DESK_CC },
