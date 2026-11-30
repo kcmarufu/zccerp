@@ -1395,6 +1395,8 @@ export interface ProcQuotation {
    * the value of those lines. Null when the whole quotation was selected.
    */
   awarded_amount?: number | string | null;
+  /** VAT / other charges included in awarded_amount for a split award; null = not paid. */
+  other_charges_awarded?: number | string | null;
   is_prequalified?: boolean;    // used in some pages
   vendor_category?: string | null;
   antiterror_verified?: boolean | number | null;

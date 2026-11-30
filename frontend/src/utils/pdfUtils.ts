@@ -285,6 +285,29 @@ export const buildPurchaseOrderHTML = (request: any, supplierQuotation?: any, po
   const currency = /^[A-Z]{3}$/.test(rawCurrency) ? rawCurrency : 'USD';
   const money = (n: number) => `${currency === 'USD' ? '$' : `${currency} `}${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
+  // VAT / other charges: lines on the quotation tied to no item. A whole
+  // quotation pays them as quoted; a split-award supplier only when
+  // Procurement chose to, at other_charges_awarded.
+  const otherChargeRows = (): string => {
+    if (!selectedQuot) return '';
+    const lines = (selectedQuot.items || []).filter((l: any) => l.request_item_id == null && Number(l.is_available) === 1);
+    if (!lines.length) return '';
+    const split = selectedQuot.awarded_amount != null;
+    if (split && selectedQuot.other_charges_awarded == null) return '';
+    const amount = split
+      ? Number(selectedQuot.other_charges_awarded)
+      : lines.reduce((t: number, l: any) => t + Number(l.total_price ?? Number(l.quantity || 0) * Number(l.unit_price || 0)), 0);
+    if (!amount) return '';
+    const label = lines.map((l: any) => l.description).filter(Boolean).join(', ') || 'VAT / other charges';
+    return `<tr>
+      <td></td>
+      <td>${label}${split ? ' <em>(on the items awarded)</em>' : ''}</td>
+      <td>—</td><td align="right">1</td><td>lot</td>
+      <td align="right">${money(amount)}</td>
+      <td align="right">${money(amount)}</td>
+    </tr>`;
+  };
+
   const itemRows = items.map((item: any, i: number) => {
     const unavailable = item.actual_quotation_id != null && Number(item.is_available) === 0;
     const share = shareOf(item);
@@ -302,7 +325,7 @@ export const buildPurchaseOrderHTML = (request: any, supplierQuotation?: any, po
       <td align="right">${unitPrice == null ? '—' : money(unitPrice)}</td>
       <td align="right">${lineTotal == null ? '—' : money(lineTotal)}</td>
     </tr>`;
-  }).join('');
+  }).join('') + otherChargeRows();
 
   const supplierName = selectedQuot ? (selectedQuot.vendor_name || selectedQuot.vendor_company || 'selected supplier') : '';
   const grandTotalLabel = selectedQuot

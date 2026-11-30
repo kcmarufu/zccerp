@@ -175,9 +175,11 @@ export const getOpenPurchaseRequestsForProject = async (projectId: number | stri
  * supplier's whole quoted line.
  */
 export interface ItemAward {
-  request_item_id: number;
+  request_item_id?: number;
   quotation_id: number | null;
   quantity?: number;
+  /** With no request_item_id: pay this supplier's VAT / other charges. */
+  other_charges?: boolean;
 }
 
 export const submitToCommittee = async (

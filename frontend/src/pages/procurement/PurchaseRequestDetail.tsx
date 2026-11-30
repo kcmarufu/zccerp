@@ -424,6 +424,41 @@ const fullLineCost = (line: { quantity?: number | string | null; unit_price?: nu
 const partCost = (part: AwardPart, line: { quantity?: number | string | null; unit_price?: number | string | null }) =>
   part.qty == null ? fullLineCost(line) : part.qty * Number(line.unit_price || 0);
 
+/** Quotation id → pay that supplier's VAT / other charges in a split award. */
+type VatChoice = Record<number, boolean>;
+
+const lineValue = (l: ProcQuotationItem) =>
+  l.total_price != null ? Number(l.total_price) : Number(l.quantity || 0) * Number(l.unit_price || 0);
+
+/** A quotation's lines tied to no requested item: VAT, levies, delivery. */
+const otherChargeLines = (q: ProcQuotation) =>
+  (q.items || []).filter(l => l.request_item_id == null && Number(l.is_available) === 1);
+
+/**
+ * The VAT / other charges a supplier is paid for its part of a split award —
+ * in proportion to its awarded items against everything it priced (the server
+ * computes the same in _otherChargesFor).
+ */
+const otherChargesFor = (q: ProcQuotation, awardedItems: number) => {
+  const other = otherChargeLines(q).reduce((s, l) => s + lineValue(l), 0);
+  if (!other) return 0;
+  const priced = (q.items || []).filter(l => l.request_item_id != null && Number(l.is_available) === 1)
+    .reduce((s, l) => s + Number(l.quantity || 0) * Number(l.unit_price || 0), 0);
+  const share = priced > 0 ? Math.min(1, awardedItems / priced) : 1;
+  return Math.round(other * share * 100) / 100;
+};
+
+/** Starting VAT choice: as awarded when the award is split, otherwise pay what each supplier quoted. */
+const defaultVatChoice = (quotations: ProcQuotation[]): VatChoice => {
+  const split = isSplitAward(quotations);
+  const choice: VatChoice = {};
+  for (const q of quotations) {
+    if (!otherChargeLines(q).length) continue;
+    choice[q.id] = split && q.is_selected ? q.other_charges_awarded != null : true;
+  }
+  return choice;
+};
+
 /** True when the request's current award is split between suppliers. */
 const isSplitAward = (quotations: ProcQuotation[] = []) => {
   const selected = quotations.filter(q => q.is_selected);
@@ -531,19 +566,27 @@ const awardChoiceError = (items: ProcRequestItem[], quotations: ProcQuotation[],
   return null;
 };
 
-const awardChoicePayload = (choice: AwardChoice) =>
-  Object.entries(choice).flatMap(([itemId, parts]) =>
-    parts.length
-      ? parts.map(p => ({ request_item_id: Number(itemId), quotation_id: p.qid, ...(p.qty == null ? {} : { quantity: p.qty }) }))
-      : [{ request_item_id: Number(itemId), quotation_id: null }]
-  );
+const awardChoicePayload = (choice: AwardChoice, vat: VatChoice = {}) => {
+  const chosen = new Set(Object.values(choice).flat().map(p => p.qid));
+  return [
+    ...Object.entries(choice).flatMap(([itemId, parts]) =>
+      parts.length
+        ? parts.map(p => ({ request_item_id: Number(itemId), quotation_id: p.qid, ...(p.qty == null ? {} : { quantity: p.qty }) }))
+        : [{ request_item_id: Number(itemId), quotation_id: null }]
+    ),
+    ...Object.entries(vat).filter(([qid, pay]) => pay && chosen.has(Number(qid)))
+      .map(([qid]) => ({ quotation_id: Number(qid), other_charges: true })),
+  ];
+};
 
 const AwardPicker: React.FC<{
   items: ProcRequestItem[];
   quotations: ProcQuotation[];
   value: AwardChoice;
   onChange: (next: AwardChoice) => void;
-}> = ({ items, quotations, value, onChange }) => {
+  vat: VatChoice;
+  onVatChange: (next: VatChoice) => void;
+}> = ({ items, quotations, value, onChange, vat, onVatChange }) => {
   const priced = items.map(item => {
     const offers = item.id ? offersFor(item.id, quotations) : [];
     const parts = item.id ? value[item.id] : undefined;
@@ -553,8 +596,20 @@ const AwardPicker: React.FC<{
     }, 0);
     return { item, offers, parts, subtotal };
   });
-  const total = priced.reduce((s, p) => s + p.subtotal, 0);
+  const itemsTotal = priced.reduce((s, p) => s + p.subtotal, 0);
   const allParts = priced.flatMap(p => p.parts || []);
+  // Each chosen supplier's awarded items, and the VAT / other charges on them.
+  const vatRows = quotations
+    .filter(q => allParts.some(p => p.qid === q.id) && otherChargeLines(q).length > 0)
+    .map(q => {
+      const awardedItems = priced.reduce((s, p) => s + (p.parts || []).filter(x => x.qid === q.id).reduce((t, x) => {
+        const offer = p.offers.find(o => o.quotation.id === x.qid);
+        return t + (offer ? partCost(x, offer.line) : 0);
+      }, 0), 0);
+      return { q, amount: otherChargesFor(q, awardedItems), pay: vat[q.id] !== false };
+    });
+  const vatTotal = vatRows.filter(r => r.pay).reduce((s, r) => s + r.amount, 0);
+  const total = itemsTotal + vatTotal;
   const currency = quotations.find(q => allParts.some(p => p.qid === q.id))?.currency || 'USD';
   const suppliers = new Set(allParts.map(p => p.qid));
   const error = awardChoiceError(items, quotations, value);
@@ -699,6 +754,25 @@ const AwardPicker: React.FC<{
                 </TableRow>
               );
             })}
+            {vatRows.map(({ q, amount, pay }) => (
+              <TableRow key={`vat-${q.id}`}>
+                <TableCell colSpan={3}>
+                  <FormControlLabel
+                    control={<Checkbox size="small" checked={pay} onChange={e => onVatChange({ ...vat, [q.id]: e.target.checked })} />}
+                    label={
+                      <Typography variant="body2">
+                        Pay <strong>{q.vendor_name}</strong>'s VAT / other charges
+                        <Typography component="span" variant="caption" color="text.secondary">
+                          {' '}({otherChargeLines(q).map(l => `${l.description}: ${fmt(lineValue(l))}`).join(', ')}
+                          {amount < otherChargeLines(q).reduce((s, l) => s + lineValue(l), 0) - 0.005 ? ' — in proportion to the items awarded' : ''})
+                        </Typography>
+                      </Typography>
+                    }
+                  />
+                </TableCell>
+                <TableCell align="right">{pay ? `${currency} ${fmt(amount)}` : '—'}</TableCell>
+              </TableRow>
+            ))}
             <TableRow>
               <TableCell colSpan={3} align="right">
                 <Typography fontWeight={700}>
@@ -766,6 +840,7 @@ const PurchaseRequestDetail: React.FC = () => {
   // resubmit dialogs, which are never open together.
   const [splitAward, setSplitAward] = useState(false);
   const [awardChoice, setAwardChoice] = useState<AwardChoice>({});
+  const [vatChoice, setVatChoice] = useState<VatChoice>({});
 
   // Recall to Procurement
   const [recallDialog, setRecallDialog] = useState(false);
@@ -972,7 +1047,7 @@ const PurchaseRequestDetail: React.FC = () => {
           }
           await submitToCommittee(
             id!, splitAward ? null : selectedQuotId, comments,
-            splitAward ? awardChoicePayload(awardChoice) : null
+            splitAward ? awardChoicePayload(awardChoice, vatChoice) : null
           );
           toast.success('Submitted to Procurement Committee');
           break;
@@ -1199,6 +1274,7 @@ const PurchaseRequestDetail: React.FC = () => {
       || needsSplitAward(request?.items || [], request?.quotations || []);
     setSplitAward(split);
     setAwardChoice(defaultAwardChoice(request?.items || [], request?.quotations || [], request?.item_awards || []));
+    setVatChoice(defaultVatChoice(request?.quotations || []));
   };
 
   const handleRecall = async () => {
@@ -1243,13 +1319,13 @@ const PurchaseRequestDetail: React.FC = () => {
         // Returned after the Committee: it goes back to the stage that returned it.
         const res = await resubmitFromProcurement(
           id!, splitAward ? null : resubmitQuotId, resubmitComments,
-          splitAward ? awardChoicePayload(awardChoice) : null
+          splitAward ? awardChoicePayload(awardChoice, vatChoice) : null
         );
         toast.success(res.message || 'Resubmitted');
       } else {
         await resubmitToCommittee(
           id!, splitAward ? null : resubmitQuotId, resubmitComments,
-          splitAward ? awardChoicePayload(awardChoice) : null
+          splitAward ? awardChoicePayload(awardChoice, vatChoice) : null
         );
         toast.success('Revised quotations resubmitted to the Procurement Committee');
       }
@@ -2628,6 +2704,8 @@ ${allCommitteeApproved ? `
                     quotations={request.quotations || []}
                     value={awardChoice}
                     onChange={setAwardChoice}
+                    vat={vatChoice}
+                    onVatChange={setVatChoice}
                   />
                 </Box>
               )}
@@ -2931,6 +3009,8 @@ ${allCommitteeApproved ? `
                 quotations={request.quotations || []}
                 value={awardChoice}
                 onChange={setAwardChoice}
+                vat={vatChoice}
+                onVatChange={setVatChoice}
               />
             </Box>
           )}

@@ -1067,7 +1067,7 @@ class ProcurementService {
             targetStatus = PROC_STATUS.PENDING_PROCUREMENT;
             await conn.execute('DELETE FROM proc_committee_votes WHERE request_id = ?', [requestId]);
             await conn.execute('DELETE FROM proc_high_value_approvals WHERE request_id = ?', [requestId]);
-            await conn.execute('UPDATE proc_quotations SET is_selected = FALSE, awarded_amount = NULL WHERE request_id = ?', [requestId]);
+            await conn.execute('UPDATE proc_quotations SET is_selected = FALSE, awarded_amount = NULL, other_charges_awarded = NULL WHERE request_id = ?', [requestId]);
             await conn.execute('DELETE FROM proc_item_awards WHERE request_id = ?', [requestId]);
           }
         }
@@ -3398,7 +3398,12 @@ class ProcurementService {
     );
     const itemIds = new Set(items.map((i) => i.id));
     const choice = new Map(); // itemId → [{ quotationId, quantity|null }]
-    for (const a of awards) {
+    // { quotation_id, other_charges: true } entries: pay that supplier's VAT /
+    // other charges (lines on its quotation tied to no item).
+    const payOtherCharges = new Set(
+      awards.filter((a) => a && a.other_charges && !a.request_item_id && a.quotation_id).map((a) => Number(a.quotation_id))
+    );
+    for (const a of awards.filter((x) => x && !(x.other_charges && !x.request_item_id))) {
       const itemId = Number(a.request_item_id);
       if (!itemIds.has(itemId)) {
         throw new Error('The award names an item that is not on this request');
@@ -3506,11 +3511,22 @@ class ProcurementService {
       }
       perItem.push({ itemId: item.id, parts });
     }
+    // VAT / other charges, for the suppliers Procurement chose to pay them to.
+    const otherByQuotation = new Map();
+    for (const qid of quotationIds) {
+      if (!payOtherCharges.has(qid)) continue;
+      const extra = await this._otherChargesFor(null, qid, amountByQuotation.get(qid));
+      if (extra > 0) {
+        otherByQuotation.set(qid, extra);
+        amountByQuotation.set(qid, Math.round((amountByQuotation.get(qid) + extra) * 100) / 100);
+      }
+    }
     const amount = Math.round([...amountByQuotation.values()].reduce((s, v) => s + v, 0) * 100) / 100;
     const currency = [...currencies][0];
 
     const summaryParts = [...itemsByVendor].map(([qid, names]) =>
-      `${vendorOf.get(qid)} (${currency} ${amountByQuotation.get(qid).toFixed(2)}): ${names.join(', ')}`
+      `${vendorOf.get(qid)} (${currency} ${amountByQuotation.get(qid).toFixed(2)}`
+      + `${otherByQuotation.has(qid) ? `, incl. VAT/other charges ${otherByQuotation.get(qid).toFixed(2)}` : ''}): ${names.join(', ')}`
     );
     if (notAwarded.length) {
       summaryParts.push(`not awarded: ${notAwarded.map((n) => this._short(n, 60)).join(', ')}`);
@@ -3521,6 +3537,7 @@ class ProcurementService {
       quotationIds,
       perItem,
       amountByQuotation,
+      otherByQuotation,
       amount,
       currency,
       summary: `Split award between ${quotationIds.length} supplier${quotationIds.length === 1 ? '' : 's'} — ${summaryParts.join('; ')}`
@@ -3530,7 +3547,7 @@ class ProcurementService {
   /** Record an award resolved by _resolveAward. Caller supplies the transaction. */
   async _applyAward(conn, requestId, award, user) {
     await conn.execute(
-      'UPDATE proc_quotations SET is_selected=FALSE, awarded_amount=NULL WHERE request_id=?',
+      'UPDATE proc_quotations SET is_selected=FALSE, awarded_amount=NULL, other_charges_awarded=NULL WHERE request_id=?',
       [requestId]
     );
 
@@ -3544,9 +3561,10 @@ class ProcurementService {
     }
 
     for (const [qid, amt] of award.amountByQuotation) {
+      const other = award.otherByQuotation && award.otherByQuotation.has(qid) ? award.otherByQuotation.get(qid) : null;
       await conn.execute(
-        'UPDATE proc_quotations SET is_selected=TRUE, awarded_amount=?, selected_at=NOW(), selected_by=? WHERE id=? AND request_id=?',
-        [amt, user.id, qid, requestId]
+        'UPDATE proc_quotations SET is_selected=TRUE, awarded_amount=?, other_charges_awarded=?, selected_at=NOW(), selected_by=? WHERE id=? AND request_id=?',
+        [amt, other, user.id, qid, requestId]
       );
     }
     await conn.execute('DELETE FROM proc_item_awards WHERE request_id = ?', [requestId]);
@@ -3570,7 +3588,7 @@ class ProcurementService {
    */
   async _currentAward(requestId) {
     const selected = await query(
-      'SELECT id, awarded_amount FROM proc_quotations WHERE request_id = ? AND is_selected = TRUE',
+      'SELECT id, awarded_amount, other_charges_awarded FROM proc_quotations WHERE request_id = ? AND is_selected = TRUE',
       [requestId]
     );
     if (!selected.length) return null;
@@ -3597,6 +3615,9 @@ class ProcurementService {
       // An award recorded before proc_item_awards existed.
       if (i.actual_quotation_id != null && !selectedIds.has(i.actual_quotation_id)) return null;
       awards.push({ request_item_id: i.id, quotation_id: i.actual_quotation_id });
+    }
+    for (const q of selected) {
+      if (q.other_charges_awarded != null) awards.push({ quotation_id: q.id, other_charges: true });
     }
     return { awards };
   }
@@ -3632,10 +3653,39 @@ class ProcurementService {
       );
     }
     await this._syncItemSummaries(conn, requestId, shares.map((s) => s.request_item_id));
+    const [[quot]] = await conn.execute('SELECT other_charges_awarded FROM proc_quotations WHERE id = ?', [quotationId]);
+    let other = null;
+    if (quot && quot.other_charges_awarded != null) {
+      other = await this._otherChargesFor(conn, quotationId, Math.round(total * 100) / 100);
+      total += other;
+    }
     await conn.execute(
-      'UPDATE proc_quotations SET awarded_amount = ? WHERE id = ?',
-      [Math.round(total * 100) / 100, quotationId]
+      'UPDATE proc_quotations SET awarded_amount = ?, other_charges_awarded = ? WHERE id = ?',
+      [Math.round(total * 100) / 100, other, quotationId]
     );
+  }
+
+  /**
+   * A supplier's VAT / other charges (quotation lines tied to no item) for the
+   * part of its quotation that is awarded: in proportion to its awarded items
+   * against all the items it priced, so a supplier awarded half of what it
+   * quoted is paid half its VAT. Awarded everything, it is paid all of them.
+   */
+  async _otherChargesFor(conn, quotationId, awardedItemsTotal) {
+    const run = conn ? (sql, p) => conn.execute(sql, p).then((r) => r[0]) : query;
+    const lines = await run(
+      `SELECT request_item_id, quantity, unit_price, total_price, is_available
+         FROM proc_quotation_items WHERE quotation_id = ?`,
+      [quotationId]
+    );
+    const value = (l) => (l.total_price != null ? Number(l.total_price) : Number(l.quantity || 0) * Number(l.unit_price || 0));
+    const otherCents = lines.filter((l) => l.request_item_id == null && Number(l.is_available) === 1)
+      .reduce((s, l) => s + toCents(value(l)), 0);
+    if (!otherCents) return 0;
+    const itemsCents = lines.filter((l) => l.request_item_id != null && Number(l.is_available) === 1)
+      .reduce((s, l) => s + toCents(Number(l.quantity || 0) * Number(l.unit_price || 0)), 0);
+    const share = itemsCents > 0 ? Math.min(1, toCents(awardedItemsTotal) / itemsCents) : 1;
+    return Math.round(otherCents * share) / 100;
   }
 
   /**
