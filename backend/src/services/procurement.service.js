@@ -76,6 +76,26 @@ const UNCATEGORIZED = '__UNCATEGORIZED__';
 // then the sum of those lines. NULL means the whole quotation was selected.
 const AWARDED_VALUE_SQL = (alias = 'q') => `COALESCE(${alias}.awarded_amount, ${alias}.total_amount)`;
 
+/**
+ * Share `totalCents` over `parts` in proportion to each part's `weight`,
+ * writing whole cents to `part.cents`. The rounding remainder goes to the
+ * heaviest part, so the parts always add up to the total exactly. With no
+ * weight at all the total is shared evenly.
+ */
+function spreadCents(parts, totalCents) {
+  if (!parts.length) return parts;
+  const totalWeight = parts.reduce((s, p) => s + Math.max(0, p.weight || 0), 0);
+  let given = 0;
+  for (const p of parts) {
+    p.cents = totalWeight > 0
+      ? Math.floor((totalCents * Math.max(0, p.weight || 0)) / totalWeight)
+      : Math.floor(totalCents / parts.length);
+    given += p.cents;
+  }
+  parts.reduce((max, p) => ((p.weight || 0) > (max.weight || 0) ? p : max), parts[0]).cents += totalCents - given;
+  return parts;
+}
+
 // The stages Procurement may recall a request from, to amend the quotations or
 // the award and send it through again.
 const RECALLABLE_STATUSES = [
@@ -382,7 +402,97 @@ class ProcurementService {
       [requestId]
     );
     this._assertItemsHaveBudgetLines(rows);
-    await assertItemsFitBudget(conn, this._toBudgetItems(rows, useActuals), projectId, { type: 'PR', id: Number(requestId) });
+    // Past the award, what each line is charged is the suppliers' awarded
+    // totals (_awardedItemParts), not requested quantity × quoted unit price —
+    // a supplier may quote a different quantity, a lot price, or VAT.
+    const budgetItems = useActuals
+      ? (await this._awardedItemParts(requestId, conn)).map((p) => ({
+          budgetLineId: p.budgetLineId, quantity: 1, unitPrice: p.cents / 100
+        }))
+      : this._toBudgetItems(rows, false);
+    await assertItemsFitBudget(conn, budgetItems, projectId, { type: 'PR', id: Number(requestId) });
+  }
+
+  /**
+   * What each requested item costs, split by supplier — the one figure the
+   * budget check, the reservation, the payment requisition and every budget
+   * deduction are built from.
+   *
+   * Before an award it is the requester's estimate. After it, it is each
+   * supplier's awarded share (proc_item_awards), and each supplier's shares are
+   * then scaled so they add up to exactly what that supplier is awarded —
+   * COALESCE(awarded_amount, total_amount). A quotation's total can carry lines
+   * that belong to no item (VAT, delivery, a discount); those are spread over
+   * its items in proportion, so the parts always sum to the awarded total.
+   *
+   * Returns [{ itemId, budgetLineId, quotationId, cents, rawCents }], one per
+   * item and supplier; rawCents is the share as quoted, before the supplier's
+   * other charges were spread over it. Items not being supplied are left out.
+   */
+  async _awardedItemParts(requestId, conn = null) {
+    const run = conn ? (sql, p) => conn.execute(sql, p).then((r) => r[0]) : query;
+    const items = await run(
+      `SELECT id, budget_line_id, quantity, estimated_unit_price, actual_unit_price, actual_total,
+              actual_quotation_id, is_available
+         FROM proc_request_items WHERE request_id = ? ORDER BY id`,
+      [requestId]
+    );
+    const selected = await run(
+      `SELECT q.id, ${AWARDED_VALUE_SQL('q')} AS value
+         FROM proc_quotations q WHERE q.request_id = ? AND q.is_selected = TRUE ORDER BY q.id`,
+      [requestId]
+    );
+    const estimate = (it) => toCents(Number(it.quantity || 0) * Number(it.estimated_unit_price || 0));
+    const available = items.filter((it) => Number(it.is_available) === 1);
+    if (!selected.length) {
+      return available.map((it) => ({
+        itemId: it.id, budgetLineId: it.budget_line_id, quotationId: null, cents: estimate(it)
+      }));
+    }
+
+    const selectedIds = new Set(selected.map((q) => Number(q.id)));
+    const shares = await run(
+      'SELECT request_item_id, quotation_id, line_total FROM proc_item_awards WHERE request_id = ? ORDER BY id',
+      [requestId]
+    );
+    const parts = [];
+    for (const it of available) {
+      const own = shares.filter((s) => Number(s.request_item_id) === Number(it.id) && selectedIds.has(Number(s.quotation_id)));
+      if (own.length) {
+        for (const s of own) {
+          parts.push({ itemId: it.id, budgetLineId: it.budget_line_id, quotationId: Number(s.quotation_id), cents: toCents(s.line_total), rawCents: toCents(s.line_total) });
+        }
+        continue;
+      }
+      // An award recorded before proc_item_awards existed.
+      const quotationId = selectedIds.has(Number(it.actual_quotation_id))
+        ? Number(it.actual_quotation_id)
+        : (selected.length === 1 ? Number(selected[0].id) : null);
+      const cents = it.actual_total != null
+        ? toCents(it.actual_total)
+        : (it.actual_unit_price != null ? toCents(Number(it.quantity || 0) * Number(it.actual_unit_price)) : estimate(it));
+      parts.push({ itemId: it.id, budgetLineId: it.budget_line_id, quotationId, cents, rawCents: cents });
+    }
+
+    for (const q of selected) {
+      const target = toCents(q.value);
+      const mine = parts.filter((p) => p.quotationId === Number(q.id));
+      // A selected supplier none of whose items could be traced (old data):
+      // its award is still charged, spread over the request's items.
+      if (!mine.length) {
+        if (!target || !parts.length) continue;
+        const extra = parts.map((p) => ({ ...p, quotationId: Number(q.id), weight: p.cents, rawCents: 0 }));
+        spreadCents(extra, target);
+        parts.push(...extra.filter((p) => p.cents));
+        continue;
+      }
+      if (mine.reduce((s, p) => s + p.cents, 0) !== target) {
+        for (const p of mine) p.weight = p.cents;
+        spreadCents(mine, target);
+      }
+    }
+    // rawCents: the share as quoted, before the supplier's other charges.
+    return parts.map(({ weight, ...p }) => ({ ...p, rawCents: p.rawCents ?? 0 }));
   }
 
   async createPurchaseRequest(data, user) {
@@ -645,6 +755,14 @@ class ProcurementService {
     // Each quotation carries its own priced breakdown, which is what the
     // comparison the Committee, Finance and the Super Admin read is built from.
     const quotations = await this.attachQuotationItems(rawQuotations);
+    // Who supplies what: one row per item and supplier. An item shared between
+    // suppliers has several; the Purchase Orders and the award table read these.
+    request.item_awards = await query(
+      `SELECT a.request_item_id, a.quotation_id, a.quantity, a.unit_price, a.line_total, q.vendor_name
+         FROM proc_item_awards a JOIN proc_quotations q ON q.id = a.quotation_id
+        WHERE a.request_id = ? AND q.is_selected = TRUE ORDER BY a.request_item_id, a.id`,
+      [requestId]
+    );
 
     // Fetch committee votes for vote-progress display
     let committeeVotes = [];
@@ -663,6 +781,16 @@ class ProcurementService {
     if (isV2(request)) {
       Object.assign(request, await this._paymentSummary(requestId, request));
       request.award_comparison = this._awardComparison(items);
+      // A quotation's total can include charges on no item (VAT, delivery,
+      // a discount). The award is what is paid, so the comparison says so.
+      const cmp = request.award_comparison;
+      if (cmp && request.selected_quotation_amount != null
+          && toCents(request.selected_quotation_amount) !== toCents(cmp.awarded_total)) {
+        const diff = (toCents(request.selected_quotation_amount) - toCents(cmp.awarded_total)) / 100;
+        cmp.changes.push(`Supplier charges not tied to an item (e.g. VAT, delivery${diff < 0 ? ', discount' : ''}): ${diff < 0 ? '-' : ''}$${Math.abs(diff).toFixed(2)}`);
+        cmp.awarded_total = Number(request.selected_quotation_amount);
+        cmp.has_changes = true;
+      }
       request.budget_impact = await this.getBudgetImpact(requestId);
       request.reservation = await reservations.getReservation('PR', Number(requestId));
       if (request.final_finance_approved_by) {
@@ -940,6 +1068,7 @@ class ProcurementService {
             await conn.execute('DELETE FROM proc_committee_votes WHERE request_id = ?', [requestId]);
             await conn.execute('DELETE FROM proc_high_value_approvals WHERE request_id = ?', [requestId]);
             await conn.execute('UPDATE proc_quotations SET is_selected = FALSE, awarded_amount = NULL WHERE request_id = ?', [requestId]);
+            await conn.execute('DELETE FROM proc_item_awards WHERE request_id = ?', [requestId]);
           }
         }
       }
@@ -1794,8 +1923,8 @@ class ProcurementService {
       }
       const act = it.actual_total != null ? Number(it.actual_total) : est;
       actual += act;
-      if (toCents(it.actual_unit_price ?? it.estimated_unit_price) !== toCents(it.estimated_unit_price)) {
-        changes.push(`"${this._short(it.item_description, 60)}": ${money(it.estimated_unit_price)} each estimated → ${money(it.actual_unit_price)} awarded`);
+      if (toCents(act) !== toCents(est)) {
+        changes.push(`"${this._short(it.item_description, 60)}": ${money(est)} estimated → ${money(act)} awarded`);
       }
     }
     return {
@@ -2423,7 +2552,13 @@ class ProcurementService {
     return { id: floatId, code };
   }
 
-  /** The float's items are the PR's awarded items, at the awarded prices. */
+  /**
+   * The float's items are the PR's awarded items: one line per item and
+   * supplier, each worth exactly that supplier's awarded share
+   * (_awardedItemParts). The lines therefore add up to the awarded total — the
+   * float's amount — and every payment is deducted from the budget lines in
+   * the same proportions.
+   */
   async _writeFloatItems(conn, floatId, req) {
     await conn.execute('DELETE FROM request_items WHERE request_id = ?', [floatId]);
     const [items] = await conn.execute(
@@ -2434,13 +2569,61 @@ class ProcurementService {
       if (!it.budget_line_id) {
         throw new Error(`"${this._short(it.item_description, 60)}" has no budget line — it cannot be paid`);
       }
-      await conn.execute(
-        `INSERT INTO request_items
-           (request_id, item_description, category, quantity, unit_of_measure, unit_price, budget_line_id, notes, created_at, updated_at)
-         VALUES (?, ?, 'PROCUREMENT', ?, ?, ?, ?, ?, NOW(3), NOW(3))`,
-        [floatId, it.item_description, it.quantity, it.unit_of_measure || 'unit',
-         it.actual_unit_price != null ? it.actual_unit_price : it.estimated_unit_price,
-         it.budget_line_id, `Purchase request ${req.request_code}, item #${it.id}`]
+    }
+    const parts = await this._awardedItemParts(req.id, conn);
+    if (!parts.some((p) => p.cents > 0)) throw new Error('No awarded items to pay for on this request');
+    const byId = new Map(items.map((it) => [Number(it.id), it]));
+    const [quots] = await conn.execute('SELECT id, vendor_name FROM proc_quotations WHERE request_id = ?', [req.id]);
+    const vendorOf = new Map(quots.map((q) => [Number(q.id), q.vendor_name]));
+    const [shares] = await conn.execute(
+      'SELECT request_item_id, quotation_id, quantity, unit_price FROM proc_item_awards WHERE request_id = ?', [req.id]
+    );
+    const supplierCount = new Set(parts.map((p) => p.quotationId)).size;
+    const insert = (description, quantity, unit, unitPrice, budgetLineId, notes) => conn.execute(
+      `INSERT INTO request_items
+         (request_id, item_description, category, quantity, unit_of_measure, unit_price, budget_line_id, notes, created_at, updated_at)
+       VALUES (?, ?, 'PROCUREMENT', ?, ?, ?, ?, ?, NOW(3), NOW(3))`,
+      [floatId, String(description).slice(0, 500), quantity, unit, unitPrice, budgetLineId, String(notes).slice(0, 1000)]
+    );
+
+    // Each item at its quoted terms; whatever a supplier charges beyond its
+    // items (VAT, delivery, a discount) is a line of its own per budget line.
+    const extraByKey = new Map();
+    for (const p of parts) {
+      const it = byId.get(Number(p.itemId));
+      if (!it) continue;
+      const supplier = p.quotationId && supplierCount > 1 ? `, supplier ${this._short(vendorOf.get(p.quotationId) || '', 80)}` : '';
+      if (p.rawCents > 0) {
+        const share = shares.find((s) => Number(s.request_item_id) === Number(p.itemId) && Number(s.quotation_id) === p.quotationId);
+        let quantity = share ? Number(share.quantity) : Number(it.quantity || 1);
+        let unitPrice = share ? Number(share.unit_price)
+          : (it.actual_unit_price != null ? Number(it.actual_unit_price) : Number(it.estimated_unit_price || 0));
+        let unit = it.unit_of_measure || 'unit';
+        let description = it.item_description;
+        if (toCents(quantity * unitPrice) !== p.rawCents) {
+          description = `${it.item_description} (${quantity} ${unit})`;
+          quantity = 1; unit = 'lot'; unitPrice = p.rawCents / 100;
+        }
+        await insert(description, quantity, unit, unitPrice, it.budget_line_id,
+          `Purchase request ${req.request_code}, item #${it.id}${supplier}`);
+      }
+      const extra = p.cents - p.rawCents;
+      if (extra) {
+        const key = `${p.quotationId}|${it.budget_line_id}`;
+        extraByKey.set(key, { quotationId: p.quotationId, budgetLineId: it.budget_line_id, cents: (extraByKey.get(key)?.cents || 0) + extra });
+      }
+    }
+    for (const x of extraByKey.values()) {
+      if (!x.cents) continue;
+      const [other] = await conn.execute(
+        'SELECT description FROM proc_quotation_items WHERE quotation_id = ? AND request_item_id IS NULL ORDER BY sort_order, id',
+        [x.quotationId]
+      );
+      const what = other.map((o) => this._short(o.description, 60)).filter(Boolean).join(', ');
+      await insert(
+        `Other charges on ${this._short(vendorOf.get(x.quotationId) || 'the', 80)} quotation${what ? ` (${what})` : ' (VAT, delivery etc.)'}`,
+        1, 'lot', x.cents / 100, x.budgetLineId,
+        `Purchase request ${req.request_code}: supplier charges not tied to one item`
       );
     }
   }
@@ -2520,10 +2703,7 @@ class ProcurementService {
     const lines = await run(
       `SELECT bl.id AS budget_line_id, bl.budget_code, bl.budget_name, bl.allocated_amount, bl.spent_amount,
               (bl.allocated_amount - bl.spent_amount - ${others}) AS balance,
-              ${others} AS reserved_by_others,
-              SUM(CASE WHEN pri.is_available = 1
-                       THEN pri.quantity * COALESCE(pri.actual_unit_price, pri.estimated_unit_price)
-                       ELSE 0 END) AS request_amount
+              ${others} AS reserved_by_others
          FROM proc_request_items pri
          JOIN budget_lines bl ON bl.id = pri.budget_line_id
         WHERE pri.request_id = ?
@@ -2531,6 +2711,15 @@ class ProcurementService {
         ORDER BY bl.budget_code`,
       [requestId]
     );
+    // What the request takes from each line: the awarded suppliers' totals,
+    // shared over the items (requested quantity × quoted unit price was wrong
+    // whenever a supplier quoted another quantity, a lot price or VAT).
+    const centsByLine = new Map();
+    for (const p of await this._awardedItemParts(requestId, conn)) {
+      const id = Number(p.budgetLineId);
+      if (id) centsByLine.set(id, (centsByLine.get(id) || 0) + p.cents);
+    }
+    for (const l of lines) l.request_amount = (centsByLine.get(Number(l.budget_line_id)) || 0) / 100;
     const paidByLine = new Map();
     const paid = await run(
       `SELECT bt.budget_line_id,
@@ -3081,19 +3270,68 @@ class ProcurementService {
        WHERE quotation_id = ? AND request_item_id IS NOT NULL`,
       [quotationId]
     );
+    // The whole quotation is awarded: every item it supplies is one share.
+    await conn.execute('DELETE FROM proc_item_awards WHERE request_id = ?', [requestId]);
     for (const line of lines) {
       const available = Number(line.is_available) === 1;
+      const lineTotal = available ? Math.round(Number(line.quantity) * Number(line.unit_price || 0) * 100) / 100 : null;
       await conn.execute(
         `UPDATE proc_request_items
             SET actual_unit_price = ?, actual_total = ?, actual_quotation_id = ?, is_available = ?
           WHERE id = ? AND request_id = ?`,
         [
           available ? line.unit_price : null,
-          available ? Number(line.quantity) * Number(line.unit_price || 0) : null,
+          lineTotal,
           quotationId,
           available ? 1 : 0,
           line.request_item_id, requestId,
         ]
+      );
+      if (available) {
+        await conn.execute(
+          `INSERT INTO proc_item_awards (request_id, request_item_id, quotation_id, quantity, unit_price, line_total)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          [requestId, line.request_item_id, quotationId, line.quantity, line.unit_price || 0, lineTotal]
+        );
+      }
+    }
+  }
+
+  /**
+   * Restate each item's summary columns from its shares in proc_item_awards:
+   * actual_total is the sum of the shares; actual_quotation_id and
+   * actual_unit_price are the supplier's when there is one, and the largest
+   * share's supplier and the average price when the item is shared. An item
+   * with no share is not being supplied.
+   */
+  async _syncItemSummaries(conn, requestId, itemIds = null) {
+    const [items] = await conn.execute('SELECT id FROM proc_request_items WHERE request_id = ?', [requestId]);
+    const [shares] = await conn.execute(
+      'SELECT request_item_id, quotation_id, quantity, unit_price, line_total FROM proc_item_awards WHERE request_id = ? ORDER BY id',
+      [requestId]
+    );
+    const wanted = itemIds ? new Set(itemIds.map(Number)) : null;
+    for (const it of items) {
+      if (wanted && !wanted.has(Number(it.id))) continue;
+      const own = shares.filter((s) => Number(s.request_item_id) === Number(it.id));
+      if (!own.length) {
+        await conn.execute(
+          `UPDATE proc_request_items SET actual_unit_price = NULL, actual_total = NULL, actual_quotation_id = NULL, is_available = 0
+            WHERE id = ? AND request_id = ?`,
+          [it.id, requestId]
+        );
+        continue;
+      }
+      const totalCents = own.reduce((s, x) => s + toCents(x.line_total), 0);
+      const qty = own.reduce((s, x) => s + Number(x.quantity || 0), 0);
+      const largest = own.reduce((m, x) => (Number(x.line_total) > Number(m.line_total) ? x : m), own[0]);
+      const unitPrice = own.length === 1
+        ? Number(own[0].unit_price)
+        : (qty > 0 ? Math.round((totalCents / qty)) / 100 : Number(largest.unit_price));
+      await conn.execute(
+        `UPDATE proc_request_items SET actual_unit_price = ?, actual_total = ?, actual_quotation_id = ?, is_available = 1
+          WHERE id = ? AND request_id = ?`,
+        [unitPrice, totalCents / 100, largest.quotation_id, it.id, requestId]
       );
     }
   }
@@ -3138,27 +3376,47 @@ class ProcurementService {
   }
 
   /**
-   * A split award must place every requested item: with a supplier whose
-   * quotation prices it as available, or with nobody (quotation_id null) when
-   * no supplier can provide it. All suppliers must quote in one currency, or
-   * the total — and with it every threshold — would be meaningless.
+   * A split award must place every requested item: with one or more suppliers
+   * whose quotations price it as available, or with nobody (quotation_id null)
+   * when no supplier can provide it. There is no limit on the number of
+   * suppliers, on a request or on one item.
+   *
+   * `awards` is [{ request_item_id, quotation_id, quantity? }]. An item may
+   * appear several times, once per supplier, to share its quantity:
+   *   - one supplier and no quantity (or the full quoted quantity): the whole
+   *     quoted line, at the quoted line total;
+   *   - otherwise each share names a quantity, no more than that supplier
+   *     quoted, at that supplier's unit price; and the shares together may not
+   *     exceed the quantity requested.
+   * All suppliers must quote in one currency, or the total — and with it every
+   * threshold — would be meaningless.
    */
   async _resolveSplitAward(requestId, awards) {
     const items = await query(
-      'SELECT id, item_description FROM proc_request_items WHERE request_id = ? ORDER BY id',
+      'SELECT id, item_description, quantity FROM proc_request_items WHERE request_id = ? ORDER BY id',
       [requestId]
     );
     const itemIds = new Set(items.map((i) => i.id));
-    const choice = new Map();
+    const choice = new Map(); // itemId → [{ quotationId, quantity|null }]
     for (const a of awards) {
       const itemId = Number(a.request_item_id);
       if (!itemIds.has(itemId)) {
         throw new Error('The award names an item that is not on this request');
       }
-      if (choice.has(itemId)) {
-        throw new Error('Each item can be awarded to only one supplier');
+      if (!choice.has(itemId)) choice.set(itemId, []);
+      const qid = a.quotation_id ? Number(a.quotation_id) : null;
+      if (!qid) continue;
+      const raw = a.quantity;
+      const quantity = raw === undefined || raw === null || raw === '' ? null : Number(raw);
+      if (quantity !== null && (!Number.isFinite(quantity) || quantity <= 0)) {
+        const item = items.find((i) => i.id === itemId);
+        throw new Error(`Enter a quantity above zero for each supplier of "${item.item_description}"`);
       }
-      choice.set(itemId, a.quotation_id ? Number(a.quotation_id) : null);
+      if (choice.get(itemId).some((s) => s.quotationId === qid)) {
+        const item = items.find((i) => i.id === itemId);
+        throw new Error(`A supplier is listed twice for "${item.item_description}" — combine the two quantities`);
+      }
+      choice.get(itemId).push({ quotationId: qid, quantity });
     }
     const unplaced = items.filter((i) => !choice.has(i.id));
     if (unplaced.length) {
@@ -3167,7 +3425,7 @@ class ProcurementService {
       );
     }
 
-    const quotationIds = [...new Set([...choice.values()].filter(Boolean))];
+    const quotationIds = [...new Set([...choice.values()].flat().map((s) => s.quotationId))];
     if (!quotationIds.length) {
       throw new Error('At least one item must be awarded to a supplier');
     }
@@ -3198,42 +3456,64 @@ class ProcurementService {
     const amountByQuotation = new Map(quotationIds.map((id) => [id, 0]));
     const itemsByVendor = new Map();
     const notAwarded = [];
+    const qty = (n) => Number(n).toLocaleString('en-US', { maximumFractionDigits: 2 });
     for (const item of items) {
-      const qid = choice.get(item.id);
-      if (!qid) {
-        perItem.push({ itemId: item.id, quotationId: null });
+      const chosen = choice.get(item.id);
+      if (!chosen.length) {
+        perItem.push({ itemId: item.id, parts: [] });
         notAwarded.push(item.item_description);
         continue;
       }
-      const line = lines.find((l) => l.quotation_id === qid && l.request_item_id === item.id);
-      if (!line) {
-        throw new Error(
-          `${vendorOf.get(qid)} has not priced "${item.item_description}". Price it on that quotation or choose another supplier`
+      const parts = [];
+      for (const s of chosen) {
+        const line = lines.find((l) => l.quotation_id === s.quotationId && l.request_item_id === item.id);
+        if (!line) {
+          throw new Error(
+            `${vendorOf.get(s.quotationId)} has not priced "${item.item_description}". Price it on that quotation or choose another supplier`
+          );
+        }
+        if (Number(line.is_available) !== 1) {
+          throw new Error(
+            `${vendorOf.get(s.quotationId)} marked "${item.item_description}" as not available. Choose another supplier for it`
+          );
+        }
+        const quoted = Number(line.quantity);
+        const unitPrice = Number(line.unit_price || 0);
+        if (chosen.length > 1 && s.quantity === null) {
+          throw new Error(`"${item.item_description}" is shared between suppliers — enter the quantity each one supplies`);
+        }
+        const quantity = s.quantity === null ? quoted : s.quantity;
+        if (toCents(quantity) > toCents(quoted)) {
+          throw new Error(
+            `${vendorOf.get(s.quotationId)} quoted ${qty(quoted)} of "${item.item_description}" — they cannot be awarded ${qty(quantity)}`
+          );
+        }
+        const lineTotal = Math.round(quantity * unitPrice * 100) / 100;
+        parts.push({ quotationId: s.quotationId, quantity, unitPrice, lineTotal });
+        amountByQuotation.set(s.quotationId, Math.round((amountByQuotation.get(s.quotationId) + lineTotal) * 100) / 100);
+        if (!itemsByVendor.has(s.quotationId)) itemsByVendor.set(s.quotationId, []);
+        itemsByVendor.get(s.quotationId).push(
+          chosen.length > 1 ? `${this._short(item.item_description, 60)} × ${qty(quantity)}` : this._short(item.item_description, 60)
         );
       }
-      if (Number(line.is_available) !== 1) {
-        throw new Error(
-          `${vendorOf.get(qid)} marked "${item.item_description}" as not available. Choose another supplier for it`
-        );
+      if (parts.length > 1) {
+        const shared = parts.reduce((sum, p) => sum + p.quantity, 0);
+        if (toCents(shared) > toCents(item.quantity)) {
+          throw new Error(
+            `"${item.item_description}": the suppliers' shares add up to ${qty(shared)}, more than the ${qty(item.quantity)} requested`
+          );
+        }
       }
-      const unitPrice = Number(line.unit_price || 0);
-      const lineTotal = Math.round(Number(line.quantity) * unitPrice * 100) / 100;
-      amountByQuotation.set(qid, amountByQuotation.get(qid) + lineTotal);
-      perItem.push({ itemId: item.id, quotationId: qid, unitPrice, lineTotal });
-      if (!itemsByVendor.has(qid)) itemsByVendor.set(qid, []);
-      itemsByVendor.get(qid).push(item.item_description);
-    }
-    for (const [qid, amt] of amountByQuotation) {
-      amountByQuotation.set(qid, Math.round(amt * 100) / 100);
+      perItem.push({ itemId: item.id, parts });
     }
     const amount = Math.round([...amountByQuotation.values()].reduce((s, v) => s + v, 0) * 100) / 100;
     const currency = [...currencies][0];
 
-    const parts = [...itemsByVendor].map(([qid, names]) =>
-      `${vendorOf.get(qid)} (${currency} ${amountByQuotation.get(qid).toFixed(2)}): ${names.map((n) => this._short(n, 60)).join(', ')}`
+    const summaryParts = [...itemsByVendor].map(([qid, names]) =>
+      `${vendorOf.get(qid)} (${currency} ${amountByQuotation.get(qid).toFixed(2)}): ${names.join(', ')}`
     );
     if (notAwarded.length) {
-      parts.push(`not awarded: ${notAwarded.map((n) => this._short(n, 60)).join(', ')}`);
+      summaryParts.push(`not awarded: ${notAwarded.map((n) => this._short(n, 60)).join(', ')}`);
     }
 
     return {
@@ -3243,7 +3523,7 @@ class ProcurementService {
       amountByQuotation,
       amount,
       currency,
-      summary: `Split award — ${parts.join('; ')}`
+      summary: `Split award between ${quotationIds.length} supplier${quotationIds.length === 1 ? '' : 's'} — ${summaryParts.join('; ')}`
     };
   }
 
@@ -3269,16 +3549,17 @@ class ProcurementService {
         [amt, user.id, qid, requestId]
       );
     }
+    await conn.execute('DELETE FROM proc_item_awards WHERE request_id = ?', [requestId]);
     for (const p of award.perItem) {
-      await conn.execute(
-        `UPDATE proc_request_items
-            SET actual_unit_price = ?, actual_total = ?, actual_quotation_id = ?, is_available = ?
-          WHERE id = ? AND request_id = ?`,
-        p.quotationId
-          ? [p.unitPrice, p.lineTotal, p.quotationId, 1, p.itemId, requestId]
-          : [null, null, null, 0, p.itemId, requestId]
-      );
+      for (const part of p.parts) {
+        await conn.execute(
+          `INSERT INTO proc_item_awards (request_id, request_item_id, quotation_id, quantity, unit_price, line_total)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          [requestId, p.itemId, part.quotationId, part.quantity, part.unitPrice, part.lineTotal]
+        );
+      }
     }
+    await this._syncItemSummaries(conn, requestId);
   }
 
   /**
@@ -3301,22 +3582,33 @@ class ProcurementService {
       'SELECT id, actual_quotation_id FROM proc_request_items WHERE request_id = ?',
       [requestId]
     );
-    if (items.some((i) => i.actual_quotation_id != null && !selectedIds.has(i.actual_quotation_id))) {
-      return null;
+    const shares = await query(
+      'SELECT request_item_id, quotation_id, quantity FROM proc_item_awards WHERE request_id = ? ORDER BY id',
+      [requestId]
+    );
+    if (shares.some((s) => !selectedIds.has(s.quotation_id))) return null;
+    const awards = [];
+    for (const i of items) {
+      const own = shares.filter((s) => s.request_item_id === i.id);
+      if (own.length) {
+        for (const s of own) awards.push({ request_item_id: i.id, quotation_id: s.quotation_id, quantity: Number(s.quantity) });
+        continue;
+      }
+      // An award recorded before proc_item_awards existed.
+      if (i.actual_quotation_id != null && !selectedIds.has(i.actual_quotation_id)) return null;
+      awards.push({ request_item_id: i.id, quotation_id: i.actual_quotation_id });
     }
-    return {
-      awards: items.map((i) => ({ request_item_id: i.id, quotation_id: i.actual_quotation_id }))
-    };
+    return { awards };
   }
 
   /**
-   * After a quotation in a split award is amended, restate the items it won
-   * from its new lines and re-total its share. A line it no longer offers
-   * leaves the item unpriced rather than carrying a superseded figure.
+   * After a quotation in a split award is amended, restate the shares it won
+   * from its new lines and re-total its award. A line it no longer offers
+   * drops that share; a share larger than the new quoted quantity is cut to it.
    */
   async _refreshSplitAwardLines(conn, requestId, quotationId) {
-    const [items] = await conn.execute(
-      'SELECT id FROM proc_request_items WHERE request_id = ? AND actual_quotation_id = ?',
+    const [shares] = await conn.execute(
+      'SELECT id, request_item_id, quantity FROM proc_item_awards WHERE request_id = ? AND quotation_id = ?',
       [requestId, quotationId]
     );
     const [lines] = await conn.execute(
@@ -3325,19 +3617,21 @@ class ProcurementService {
       [quotationId]
     );
     let total = 0;
-    for (const item of items) {
-      const line = lines.find((l) => l.request_item_id === item.id);
-      const available = line && Number(line.is_available) === 1;
-      const lineTotal = available
-        ? Math.round(Number(line.quantity) * Number(line.unit_price || 0) * 100) / 100
-        : null;
-      if (available) total += lineTotal;
+    for (const share of shares) {
+      const line = lines.find((l) => l.request_item_id === share.request_item_id);
+      if (!line || Number(line.is_available) !== 1) {
+        await conn.execute('DELETE FROM proc_item_awards WHERE id = ?', [share.id]);
+        continue;
+      }
+      const quantity = Math.min(Number(share.quantity), Number(line.quantity));
+      const lineTotal = Math.round(quantity * Number(line.unit_price || 0) * 100) / 100;
+      total += lineTotal;
       await conn.execute(
-        `UPDATE proc_request_items SET actual_unit_price = ?, actual_total = ?, is_available = ?
-          WHERE id = ? AND request_id = ?`,
-        [available ? line.unit_price : null, lineTotal, available ? 1 : 0, item.id, requestId]
+        'UPDATE proc_item_awards SET quantity = ?, unit_price = ?, line_total = ? WHERE id = ?',
+        [quantity, line.unit_price || 0, lineTotal, share.id]
       );
     }
+    await this._syncItemSummaries(conn, requestId, shares.map((s) => s.request_item_id));
     await conn.execute(
       'UPDATE proc_quotations SET awarded_amount = ? WHERE id = ?',
       [Math.round(total * 100) / 100, quotationId]

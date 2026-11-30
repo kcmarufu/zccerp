@@ -9,7 +9,7 @@ import {
   Table, TableContainer, TableHead, TableRow, TableCell, TableBody, Dialog, DialogTitle,
   DialogContent, DialogActions, TextField, IconButton, Tooltip, Stack,
   Stepper, Step, StepLabel, List, ListItem, ListItemText,
-  ListItemAvatar, alpha, useTheme, MenuItem, Switch
+  ListItemAvatar, alpha, useTheme, MenuItem, Switch, Checkbox, FormControlLabel
 } from '@mui/material';
 import {
   ArrowBack as BackIcon,
@@ -82,7 +82,7 @@ import {
   getPopObligations,
   ProofOfPayment
 } from '../../services/procurementService';
-import { ProcQuotation, ProcQuotationItem, ProcRequestItem, ProcVendor } from '../../types';
+import { ProcItemAward, ProcQuotation, ProcQuotationItem, ProcRequestItem, ProcVendor } from '../../types';
 import VendorPicker from '../../components/procurement/VendorPicker';
 import VendorQuickDialog from '../../components/procurement/VendorQuickDialog';
 import { SupplierRatingPanel } from '../../components/procurement/SupplierRatings';
@@ -399,12 +399,15 @@ const QuotationLinesEditor: React.FC<{
 // ─── Split award ──────────────────────────────────────────────────────────────
 //
 // When suppliers are each best on different items, Procurement awards item by
-// item instead of picking one quotation for everything. Each requested item is
-// placed with one quotation that prices it as available — or marked not
-// awarded when nobody can supply it.
+// item instead of picking one quotation for everything. Any number of
+// suppliers may be awarded, and one item may be shared between several of
+// them by quantity (e.g. 100 T-shirts from one, 60 from another). An item no
+// supplier can provide is marked not awarded.
 
-/** Requested item id → quotation id; 0 = not awarded. Missing = not yet chosen. */
-type AwardChoice = Record<number, number>;
+/** One supplier's share of an item. qty null: that supplier's whole quoted line. */
+type AwardPart = { qid: number; qty: number | null };
+/** Requested item id → its suppliers; [] = not awarded. Missing = not yet chosen. */
+type AwardChoice = Record<number, AwardPart[]>;
 
 /** The quotations that can supply an item, with the line each one prices it at. */
 const offersFor = (itemId: number, quotations: ProcQuotation[]) =>
@@ -412,6 +415,14 @@ const offersFor = (itemId: number, quotations: ProcQuotation[]) =>
     const line = (q.items || []).find(l => Number(l.request_item_id) === itemId && Number(l.is_available) === 1);
     return line ? [{ quotation: q, line }] : [];
   });
+
+/** What a quoted line costs in full: the supplier's quantity × their unit price. */
+const fullLineCost = (line: { quantity?: number | string | null; unit_price?: number | string | null }) =>
+  Number(line.quantity || 0) * Number(line.unit_price || 0);
+
+/** What one share costs. */
+const partCost = (part: AwardPart, line: { quantity?: number | string | null; unit_price?: number | string | null }) =>
+  part.qty == null ? fullLineCost(line) : part.qty * Number(line.unit_price || 0);
 
 /** True when the request's current award is split between suppliers. */
 const isSplitAward = (quotations: ProcQuotation[] = []) => {
@@ -436,40 +447,96 @@ const itemsLeftBehind = (quotation: ProcQuotation | undefined, items: ProcReques
 const needsSplitAward = (items: ProcRequestItem[], quotations: ProcQuotation[]) =>
   quotations.length > 1 && quotations.every(q => itemsLeftBehind(q, items, quotations).length > 0);
 
-/**
- * Starting point for the picker: the existing split award where there is one,
- * otherwise the cheapest available offer for each item.
- */
-const defaultAwardChoice = (items: ProcRequestItem[], quotations: ProcQuotation[]): AwardChoice => {
-  const split = isSplitAward(quotations);
+/** Each item with the cheapest of the given quotations that offers it; none offering it → not awarded. */
+const cheapestChoice = (items: ProcRequestItem[], quotations: ProcQuotation[]): AwardChoice => {
   const choice: AwardChoice = {};
   for (const item of items) {
     if (!item.id) continue;
     const offers = offersFor(item.id, quotations);
-    if (split && item.actual_quotation_id != null && offers.some(o => o.quotation.id === Number(item.actual_quotation_id))) {
-      choice[item.id] = Number(item.actual_quotation_id);
-      continue;
-    }
-    if (!offers.length) continue;
-    const cheapest = [...offers].sort((a, b) => Number(a.line.unit_price || 0) - Number(b.line.unit_price || 0))[0];
-    choice[item.id] = cheapest.quotation.id;
+    if (!offers.length) { choice[item.id] = []; continue; }
+    const cheapest = [...offers].sort((a, b) => fullLineCost(a.line) - fullLineCost(b.line))[0];
+    choice[item.id] = [{ qid: cheapest.quotation.id, qty: null }];
   }
   return choice;
 };
+
+/**
+ * Starting point for the picker: the existing split award where there is one,
+ * otherwise the cheapest available offer for each item.
+ */
+const defaultAwardChoice = (items: ProcRequestItem[], quotations: ProcQuotation[], itemAwards: ProcItemAward[] = []): AwardChoice => {
+  const fresh = cheapestChoice(items, quotations);
+  if (!isSplitAward(quotations)) {
+    // Items nobody quotes stay unchosen, so the officer decides on them.
+    for (const [id, parts] of Object.entries(fresh)) if (!parts.length) delete fresh[Number(id)];
+    return fresh;
+  }
+  const choice: AwardChoice = {};
+  for (const item of items) {
+    if (!item.id) continue;
+    const offers = offersFor(item.id, quotations);
+    const shares = itemAwards.filter(a => Number(a.request_item_id) === item.id
+      && offers.some(o => o.quotation.id === Number(a.quotation_id)));
+    if (shares.length) {
+      choice[item.id] = shares.map(a => {
+        const line = offers.find(o => o.quotation.id === Number(a.quotation_id))!.line;
+        const full = shares.length === 1 && Number(a.quantity) === Number(line.quantity);
+        return { qid: Number(a.quotation_id), qty: full ? null : Number(a.quantity) };
+      });
+    } else if (item.actual_quotation_id != null && offers.some(o => o.quotation.id === Number(item.actual_quotation_id))) {
+      choice[item.id] = [{ qid: Number(item.actual_quotation_id), qty: null }];
+    } else if (Number(item.is_available) === 0) {
+      choice[item.id] = [];
+    } else if (fresh[item.id]?.length) {
+      choice[item.id] = fresh[item.id];
+    }
+  }
+  return choice;
+};
+
+const fmtQty = (n: number | string | null | undefined) =>
+  Number(n || 0).toLocaleString('en-US', { maximumFractionDigits: 2 });
 
 /** Why the choice cannot be submitted yet, or null when it can. */
 const awardChoiceError = (items: ProcRequestItem[], quotations: ProcQuotation[], choice: AwardChoice): string | null => {
   const unplaced = items.filter(i => i.id && choice[i.id] === undefined);
   if (unplaced.length) return `Choose a supplier (or "Not awarded") for: ${unplaced.map(i => i.item_description).join(', ')}`;
-  const chosen = Object.values(choice).filter(Boolean);
+  const chosen = Object.values(choice).flat().map(p => p.qid);
   if (!chosen.length) return 'At least one item must be awarded to a supplier';
+  for (const item of items) {
+    const parts = item.id ? choice[item.id] || [] : [];
+    if (new Set(parts.map(p => p.qid)).size !== parts.length) {
+      return `A supplier is listed twice for "${item.item_description}" — combine the two quantities`;
+    }
+    const offers = offersFor(item.id!, quotations);
+    for (const p of parts) {
+      const offer = offers.find(o => o.quotation.id === p.qid);
+      if (!offer) return `Choose a supplier that quoted "${item.item_description}"`;
+      if (parts.length > 1 && (p.qty == null || !(p.qty > 0))) {
+        return `"${item.item_description}" is shared between suppliers — enter the quantity each one supplies`;
+      }
+      if (p.qty != null && p.qty > Number(offer.line.quantity || 0)) {
+        return `${offer.quotation.vendor_name} quoted ${fmtQty(offer.line.quantity)} of "${item.item_description}" — they cannot be awarded ${fmtQty(p.qty)}`;
+      }
+    }
+    if (parts.length > 1) {
+      const shared = parts.reduce((s, p) => s + (p.qty || 0), 0);
+      if (Math.round(shared * 100) > Math.round(Number(item.quantity || 0) * 100)) {
+        return `"${item.item_description}": the suppliers' shares add up to ${fmtQty(shared)}, more than the ${fmtQty(item.quantity)} requested`;
+      }
+    }
+  }
   const currencies = new Set(quotations.filter(q => chosen.includes(q.id)).map(q => q.currency || 'USD'));
   if (currencies.size > 1) return `Every supplier in a split award must be quoted in the same currency (found ${Array.from(currencies).join(', ')})`;
   return null;
 };
 
 const awardChoicePayload = (choice: AwardChoice) =>
-  Object.entries(choice).map(([itemId, qid]) => ({ request_item_id: Number(itemId), quotation_id: qid || null }));
+  Object.entries(choice).flatMap(([itemId, parts]) =>
+    parts.length
+      ? parts.map(p => ({ request_item_id: Number(itemId), quotation_id: p.qid, ...(p.qty == null ? {} : { quantity: p.qty }) }))
+      : [{ request_item_id: Number(itemId), quotation_id: null }]
+  );
 
 const AwardPicker: React.FC<{
   items: ProcRequestItem[];
@@ -479,58 +546,159 @@ const AwardPicker: React.FC<{
 }> = ({ items, quotations, value, onChange }) => {
   const priced = items.map(item => {
     const offers = item.id ? offersFor(item.id, quotations) : [];
-    const chosen = item.id ? value[item.id] : undefined;
-    const offer = offers.find(o => o.quotation.id === chosen);
-    const subtotal = offer ? Number(item.quantity || 1) * Number(offer.line.unit_price || 0) : 0;
-    return { item, offers, chosen, offer, subtotal };
+    const parts = item.id ? value[item.id] : undefined;
+    const subtotal = (parts || []).reduce((s, p) => {
+      const offer = offers.find(o => o.quotation.id === p.qid);
+      return s + (offer ? partCost(p, offer.line) : 0);
+    }, 0);
+    return { item, offers, parts, subtotal };
   });
   const total = priced.reduce((s, p) => s + p.subtotal, 0);
-  const currency = priced.find(p => p.offer)?.offer?.quotation.currency || 'USD';
-  const suppliers = new Set(priced.filter(p => p.offer).map(p => p.chosen));
+  const allParts = priced.flatMap(p => p.parts || []);
+  const currency = quotations.find(q => allParts.some(p => p.qid === q.id))?.currency || 'USD';
+  const suppliers = new Set(allParts.map(p => p.qid));
   const error = awardChoiceError(items, quotations, value);
+  const fmt = (n: number) => n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+  const setParts = (itemId: number, parts: AwardPart[]) => onChange({ ...value, [itemId]: parts });
+
+  // Quick select: tick any number of quotations; each item goes to the
+  // cheapest ticked supplier that quoted it. Fine-tune per item below.
+  const ticked = quotations.filter(q => suppliers.has(q.id)).map(q => q.id);
+  const toggleQuotation = (qid: number) => {
+    const next = ticked.includes(qid) ? ticked.filter(id => id !== qid) : [...ticked, qid];
+    onChange(next.length ? cheapestChoice(items, quotations.filter(q => next.includes(q.id))) : {});
+  };
 
   return (
     <Box>
+      <Box mb={1.5}>
+        <Typography variant="body2" fontWeight={600} gutterBottom>Award to these suppliers</Typography>
+        <Box display="flex" flexWrap="wrap" columnGap={2}>
+          {quotations.map(q => (
+            <FormControlLabel
+              key={q.id}
+              control={<Checkbox size="small" checked={ticked.includes(q.id)} onChange={() => toggleQuotation(q.id)} />}
+              label={<Typography variant="body2">{q.vendor_name} <Typography component="span" variant="caption" color="text.secondary">({q.currency} {fmt(Number(q.total_amount || 0))})</Typography></Typography>}
+            />
+          ))}
+        </Box>
+        <Typography variant="caption" color="text.secondary">
+          Each item goes to the cheapest ticked supplier that quoted it. Below, change an item's supplier, or use
+          “Add supplier” to share one item between several suppliers by quantity.
+        </Typography>
+      </Box>
       <TableContainer>
         <Table size="small">
           <TableHead>
             <TableRow>
               <TableCell>Item</TableCell>
               <TableCell align="right">Qty</TableCell>
-              <TableCell sx={{ minWidth: 220 }}>Supplier</TableCell>
+              <TableCell sx={{ minWidth: 300 }}>Supplier(s)</TableCell>
               <TableCell align="right">Subtotal</TableCell>
             </TableRow>
           </TableHead>
           <TableBody>
-            {priced.map(({ item, offers, chosen, subtotal, offer }) => (
-              <TableRow key={item.id}>
-                <TableCell>
-                  <Typography variant="body2">{item.item_description}</Typography>
-                </TableCell>
-                <TableCell align="right">{item.quantity}</TableCell>
-                <TableCell>
-                  <TextField
-                    select size="small" fullWidth
-                    value={chosen === undefined ? '' : chosen}
-                    onChange={e => onChange({ ...value, [item.id!]: Number(e.target.value) })}
-                    error={chosen === undefined}
-                    helperText={offers.length === 0 ? 'No quotation offers this item' : undefined}
-                  >
-                    {offers.map(({ quotation, line }) => (
-                      <MenuItem key={quotation.id} value={quotation.id}>
-                        {quotation.vendor_name} — {quotation.currency} {Number(line.unit_price || 0).toLocaleString('en-US', { minimumFractionDigits: 2 })} each
-                      </MenuItem>
-                    ))}
-                    <MenuItem value={0}><em>Not awarded — no supplier</em></MenuItem>
-                  </TextField>
-                </TableCell>
-                <TableCell align="right">
-                  {offer
-                    ? `${offer.quotation.currency} ${subtotal.toLocaleString('en-US', { minimumFractionDigits: 2 })}`
-                    : '—'}
-                </TableCell>
-              </TableRow>
-            ))}
+            {priced.map(({ item, offers, parts, subtotal }) => {
+              const itemId = item.id!;
+              const rows: (AwardPart | null)[] = parts === undefined ? [null] : parts.length ? parts : [null];
+              const shared = (parts || []).length > 1;
+              const unused = offers.filter(o => !(parts || []).some(p => p.qid === o.quotation.id));
+              return (
+                <TableRow key={itemId}>
+                  <TableCell>
+                    <Typography variant="body2">{item.item_description}</Typography>
+                  </TableCell>
+                  <TableCell align="right">{fmtQty(item.quantity)}</TableCell>
+                  <TableCell>
+                    <Stack spacing={1}>
+                      {rows.map((part, idx) => {
+                        const offer = part ? offers.find(o => o.quotation.id === part.qid) : undefined;
+                        return (
+                          <Box key={part ? part.qid : 'none'} display="flex" gap={1} alignItems="flex-start">
+                            <TextField
+                              select size="small" fullWidth
+                              value={part ? part.qid : parts === undefined ? '' : 0}
+                              onChange={e => {
+                                const qid = Number(e.target.value);
+                                if (!qid) { setParts(itemId, []); return; }
+                                const next = [...(parts || [])];
+                                if (part) next[idx] = { ...part, qid }; else next.push({ qid, qty: null });
+                                setParts(itemId, next);
+                              }}
+                              error={parts === undefined}
+                              helperText={offers.length === 0 ? 'No quotation offers this item'
+                                : offer ? `Quoted ${fmtQty(offer.line.quantity)} × ${offer.quotation.currency} ${fmt(Number(offer.line.unit_price || 0))}` : undefined}
+                            >
+                              {offers
+                                .filter(o => !part || o.quotation.id === part.qid || !(parts || []).some(p => p.qid === o.quotation.id))
+                                .map(({ quotation, line }) => (
+                                  <MenuItem key={quotation.id} value={quotation.id}>
+                                    {quotation.vendor_name} — {quotation.currency} {fmt(Number(line.unit_price || 0))} each
+                                  </MenuItem>
+                                ))}
+                              {!shared && <MenuItem value={0}><em>Not awarded — no supplier</em></MenuItem>}
+                            </TextField>
+                            {part && shared && (
+                              <TextField
+                                size="small" type="number" label="Qty" sx={{ width: 110, flexShrink: 0 }}
+                                value={part.qty ?? ''}
+                                inputProps={{ min: 0, step: 'any', max: Number(offer?.line.quantity || 0) }}
+                                onChange={e => {
+                                  const next = [...(parts || [])];
+                                  next[idx] = { ...part, qty: e.target.value === '' ? null : Number(e.target.value) };
+                                  setParts(itemId, next);
+                                }}
+                              />
+                            )}
+                            {part && shared && (
+                              <Tooltip title="Remove this supplier">
+                                <IconButton size="small" onClick={() => {
+                                  const next = (parts || []).filter((_, i) => i !== idx);
+                                  // Back to one supplier: they take their whole quoted line.
+                                  setParts(itemId, next.length === 1 ? [{ ...next[0], qty: null }] : next);
+                                }}>
+                                  <DeleteIcon fontSize="small" />
+                                </IconButton>
+                              </Tooltip>
+                            )}
+                          </Box>
+                        );
+                      })}
+                      {(parts || []).length > 0 && unused.length > 0 && (
+                        <Box>
+                          <Button
+                            size="small" startIcon={<AddIcon />}
+                            onClick={() => {
+                              const current = parts || [];
+                              const requested = Number(item.quantity || 0);
+                              // Sharing starts by splitting the requested quantity:
+                              // the new supplier gets whatever is not yet placed.
+                              const placed = current.length === 1 && current[0].qty == null
+                                ? Math.min(requested, Number(offers.find(o => o.quotation.id === current[0].qid)?.line.quantity || requested))
+                                : current.reduce((s, p) => s + (p.qty || 0), 0);
+                              const first = current.length === 1 && current[0].qty == null
+                                ? [{ ...current[0], qty: placed }]
+                                : current;
+                              const rest = Math.max(0, Math.round((requested - placed) * 100) / 100);
+                              const nextOffer = unused[0];
+                              setParts(itemId, [...first, { qid: nextOffer.quotation.id, qty: Math.min(rest, Number(nextOffer.line.quantity || rest)) }]);
+                            }}
+                          >
+                            Add supplier
+                          </Button>
+                        </Box>
+                      )}
+                    </Stack>
+                  </TableCell>
+                  <TableCell align="right">
+                    {(parts || []).length
+                      ? `${currency} ${fmt(subtotal)}`
+                      : '—'}
+                  </TableCell>
+                </TableRow>
+              );
+            })}
             <TableRow>
               <TableCell colSpan={3} align="right">
                 <Typography fontWeight={700}>
@@ -539,7 +707,7 @@ const AwardPicker: React.FC<{
               </TableCell>
               <TableCell align="right">
                 <Typography fontWeight={700}>
-                  {currency} {total.toLocaleString('en-US', { minimumFractionDigits: 2 })}
+                  {currency} {fmt(total)}
                 </Typography>
               </TableCell>
             </TableRow>
@@ -1030,7 +1198,7 @@ const PurchaseRequestDetail: React.FC = () => {
     const split = isSplitAward(request?.quotations || [])
       || needsSplitAward(request?.items || [], request?.quotations || []);
     setSplitAward(split);
-    setAwardChoice(defaultAwardChoice(request?.items || [], request?.quotations || []));
+    setAwardChoice(defaultAwardChoice(request?.items || [], request?.quotations || [], request?.item_awards || []));
   };
 
   const handleRecall = async () => {
@@ -1452,6 +1620,13 @@ ${allCommitteeApproved ? `
   const vendorOfQuotation = (quotationId?: number | null) =>
     (request.quotations || []).find(q => q.id === Number(quotationId))?.vendor_name;
   const hasActuals = (request.items || []).some(i => i.actual_quotation_id != null);
+  const itemAwards = request.item_awards || [];
+  /** How many items a supplier was awarded (in full or a share of). */
+  const itemsAwardedTo = (quotationId: number) => {
+    const fromShares = new Set(itemAwards.filter(a => Number(a.quotation_id) === quotationId).map(a => Number(a.request_item_id)));
+    return fromShares.size
+      || (request.items || []).filter(i => Number(i.actual_quotation_id) === quotationId && Number(i.is_available) === 1).length;
+  };
   const totalActual = (request.items || []).reduce(
     (sum, i) => sum + Number(i.actual_total || 0), 0
   );
@@ -1638,11 +1813,16 @@ ${allCommitteeApproved ? `
                         {item.specifications && (
                           <Typography variant="caption" color="text.secondary" display="block">{item.specifications}</Typography>
                         )}
-                        {splitAwarded && !unavailable && item.actual_quotation_id != null && (
-                          <Typography variant="caption" color="success.dark" display="block">
-                            Supplier: {vendorOfQuotation(item.actual_quotation_id) || '—'}
-                          </Typography>
-                        )}
+                        {splitAwarded && !unavailable && item.actual_quotation_id != null && (() => {
+                          const shares = itemAwards.filter(a => Number(a.request_item_id) === item.id);
+                          return (
+                            <Typography variant="caption" color="success.dark" display="block">
+                              {shares.length > 1
+                                ? <>Suppliers: {shares.map(a => `${a.vendor_name || vendorOfQuotation(a.quotation_id) || '—'} × ${Number(a.quantity)} (${money(a.line_total)})`).join(', ')}</>
+                                : <>Supplier: {vendorOfQuotation(item.actual_quotation_id) || '—'}</>}
+                            </Typography>
+                          );
+                        })()}
                         {unavailable && (
                           <Chip label={splitAwarded ? 'Not awarded' : 'Not available from supplier'} size="small" color="warning" variant="outlined" sx={{ mt: 0.5, height: 20, fontSize: '0.65rem' }} />
                         )}
@@ -1725,7 +1905,7 @@ ${allCommitteeApproved ? `
                               <Chip
                                 color="success" size="small"
                                 label={quot.awarded_amount != null
-                                  ? `Awarded ${(request.items || []).filter(i => Number(i.actual_quotation_id) === quot.id && Number(i.is_available) === 1).length} item(s) · ${quot.currency} ${Number(quot.awarded_amount).toLocaleString('en-US', { minimumFractionDigits: 2 })}`
+                                  ? `Awarded ${itemsAwardedTo(quot.id)} item(s) · ${quot.currency} ${Number(quot.awarded_amount).toLocaleString('en-US', { minimumFractionDigits: 2 })}`
                                   : 'Selected'}
                               />
                             )}

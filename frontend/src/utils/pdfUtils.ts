@@ -251,8 +251,16 @@ export const downloadPurchaseOrderPDF = (request: any, filename: string): void =
 export const buildPurchaseOrderHTML = (request: any, supplierQuotation?: any, poSuffix = '', pageLabel = ''): string => {
   const quotations: any[] = request.quotations || [];
   const selectedQuot: any = supplierQuotation || quotations.find((q: any) => q.is_selected);
+  // Each supplier's share of each item (an item may be shared between
+  // suppliers). A share is in the supplier's quoted terms, so the PO prints the
+  // quantity and price that supplier agreed to.
+  const awards: any[] = request.item_awards || [];
+  const shareOf = (item: any) => selectedQuot
+    ? awards.find((a: any) => Number(a.request_item_id) === Number(item.id) && Number(a.quotation_id) === Number(selectedQuot.id))
+    : undefined;
   const items: any[] = supplierQuotation
-    ? (request.items || []).filter((it: any) => Number(it.actual_quotation_id) === Number(supplierQuotation.id))
+    ? (request.items || []).filter((it: any) => shareOf(it)
+        || (!awards.some((a: any) => Number(a.request_item_id) === Number(it.id)) && Number(it.actual_quotation_id) === Number(supplierQuotation.id)))
     : (request.items || []);
   const reqCode = `${request.request_code}${poSuffix}`;
 
@@ -279,15 +287,17 @@ export const buildPurchaseOrderHTML = (request: any, supplierQuotation?: any, po
 
   const itemRows = items.map((item: any, i: number) => {
     const unavailable = item.actual_quotation_id != null && Number(item.is_available) === 0;
-    const unitPrice = item.actual_unit_price == null ? null : Number(item.actual_unit_price);
-    const lineTotal = item.actual_total == null
+    const share = shareOf(item);
+    const unitPrice = share ? Number(share.unit_price) : item.actual_unit_price == null ? null : Number(item.actual_unit_price);
+    const lineTotal = share ? Number(share.line_total) : item.actual_total == null
       ? (unitPrice == null ? null : unitPrice * Number(item.quantity || 1))
       : Number(item.actual_total);
+    const quantity = share ? Number(share.quantity) : Number(item.quantity || 1);
     return `<tr${unavailable ? ' style="color:#999"' : ''}>
       <td>${i + 1}</td>
       <td>${item.item_description || item.description || '—'}${unavailable ? ' <em>(not supplied)</em>' : ''}</td>
       <td>${item.specifications || '—'}</td>
-      <td align="right">${Number(item.quantity || 1)}</td>
+      <td align="right">${quantity}</td>
       <td>${item.unit || item.unit_of_measure || 'pcs'}</td>
       <td align="right">${unitPrice == null ? '—' : money(unitPrice)}</td>
       <td align="right">${lineTotal == null ? '—' : money(lineTotal)}</td>

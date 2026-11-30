@@ -168,12 +168,16 @@ export const getOpenPurchaseRequestsForProject = async (projectId: number | stri
 };
 
 /**
- * One requested item and the quotation it is awarded to — a split award sends
- * one of these per item. quotation_id null: no supplier can provide it.
+ * One requested item and a quotation it is awarded to. A split award sends one
+ * of these per item and supplier — an item shared between suppliers appears
+ * once per supplier, each with the quantity that supplier provides.
+ * quotation_id null: no supplier can provide it. quantity omitted: the
+ * supplier's whole quoted line.
  */
 export interface ItemAward {
   request_item_id: number;
   quotation_id: number | null;
+  quantity?: number;
 }
 
 export const submitToCommittee = async (
