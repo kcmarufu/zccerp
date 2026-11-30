@@ -10,8 +10,9 @@
  *   HEAD_OF_PROGRAMS → any ADMIN
  *   ADMIN            → any other ADMIN (self-approval blocked)
  *
- * There is no override: the HR Office (Admin & HR HOD/Lead) and the Super
- * Admin follow the same table as everyone else (user decision 2026-11-17).
+ * The one override: a Super Admin may approve any department's leave — anyone's
+ * but their own (user decision 2026-11-30). The HR Office (Admin & HR HOD/Lead)
+ * follows the table like everyone else (user decision 2026-11-17).
  *
  * The service exposes:
  *   - resolveApprover(requester)         — for create-time validation / display
@@ -111,6 +112,7 @@ async function resolveApprover({ userId, role, departmentId }) {
  *   HOD    → a Super Admin
  *   Admin  → another Super Admin
  *   (a department with nobody to approve falls back to a Super Admin)
+ * and a Super Admin may approve anyone's leave but their own.
  */
 async function assertCanApprove(approver, requester) {
   if (!approver || !approver.role) {
@@ -122,6 +124,9 @@ async function assertCanApprove(approver, requester) {
   if (approver.id && requester.userId && Number(approver.id) === Number(requester.userId)) {
     throw new Error('You cannot approve your own leave request');
   }
+
+  // A Super Admin approves leave in every department (user decision 2026-11-30).
+  if (approver.role === ROLES.ADMIN) return;
 
   const target = await resolveApprover(requester);
 
@@ -191,31 +196,9 @@ function pendingForApproverWhereClause(approver, scope = 'department') {
     };
   }
 
-  // ── Super Admin: every HOD, other Super Admins, and the fallback cases ──
+  // ── Super Admin: every department, everyone but themselves (2026-11-30) ──
   if (approver.role === ROLES.ADMIN) {
-    const noOneInDept = (roles) => `NOT EXISTS (
-            SELECT 1 FROM users u2
-            JOIN roles r2 ON u2.role_id = r2.id
-            WHERE u2.department_id = e.department_id
-              AND r2.role_name IN (${roles.map(() => '?').join(', ')})
-              AND u2.is_active = TRUE
-          )`;
-    return {
-      sql: `(
-        req_r.role_name = ?
-        OR (req_r.role_name = ? AND req_u.id <> ?)
-        OR (req_r.role_name = ? AND ${noOneInDept([ROLES.HEAD_OF_PROGRAMS])})
-        OR (${reqRole} NOT IN (?, ?, ?)
-            AND ${noOneInDept([ROLES.PROGRAM_LEAD, ROLES.HEAD_OF_PROGRAMS])})
-      )`,
-      params: [
-        ROLES.HEAD_OF_PROGRAMS,
-        ROLES.ADMIN, approver.id,
-        ROLES.PROGRAM_LEAD, ROLES.HEAD_OF_PROGRAMS,
-        ROLES.GENERAL_USER, ROLES.PROGRAM_LEAD, ROLES.HEAD_OF_PROGRAMS, ROLES.ADMIN,
-        ROLES.PROGRAM_LEAD, ROLES.HEAD_OF_PROGRAMS,
-      ],
-    };
+    return { sql: notMe, params: [approver.id] };
   }
 
   // Other roles cannot approve leave.

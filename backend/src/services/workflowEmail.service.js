@@ -38,6 +38,12 @@ const leaveApproval = require('./leaveApproval.service');
 const emailService = require('./email.service');
 
 const GS_JOB_TITLE = 'General Secretary';
+
+// Staff whose leave requests are also emailed to the General Secretary, on
+// top of their usual approver (user decision 2026-11-30). By user id, so a
+// rename or a second person with the same name cannot change who it covers.
+//   124 Kudzai Gwamanda (AHR)
+const LEAVE_COPY_TO_GS_USER_IDS = [124];
 const HIGH_VALUE = 'PENDING_HIGH_VALUE_APPROVAL';
 const DEPT_DESK_ROLES = [ROLES.PROGRAM_LEAD, ROLES.HEAD_OF_PROGRAMS];
 
@@ -420,6 +426,18 @@ class WorkflowEmailService {
       details: this._leaveDetails(record),
       link: '/hr/leave'
     }, [record.requester_id]);
+
+    if (LEAVE_COPY_TO_GS_USER_IDS.includes(Number(record.requester_id))) {
+      const approverIds = (await this._leaveApprovers(record)).map((p) => p.id);
+      await this._sendToAll(await this._generalSecretary(), {
+        subject: `Leave request from ${fullName(record)}`,
+        heading: 'A leave request has been submitted',
+        tone: 'action',
+        intro: `${fullName(record)} has submitted a leave request. As a Super Admin you can approve or reject it from the leave approvals page.`,
+        details: this._leaveDetails(record),
+        link: '/hr/leave'
+      }, [record.requester_id, ...approverIds]);
+    }
   }
 
   /**
