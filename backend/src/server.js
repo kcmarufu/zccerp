@@ -15,6 +15,7 @@ const routes = require('./routes');
 const leaveAccrualScheduler = require('./scheduler/leaveAccrual.scheduler');
 const zeroRateLeaveScheduler = require('./scheduler/zeroRateLeave.scheduler');
 const budgetReservationScheduler = require('./scheduler/budgetReservation.scheduler');
+const approverDigestScheduler = require('./scheduler/approverDigest.scheduler');
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -170,6 +171,9 @@ const startServer = async () => {
 
       // Reject pending leave raised from zero-accrual-rate accounts (boot + hourly)
       zeroRateLeaveScheduler.start();
+
+      // Approver email digest: queued desk emails go out at 08:00 and 14:00 Harare
+      approverDigestScheduler.start();
     });
   } catch (error) {
     logger.error('Failed to start server:', error);
