@@ -15,11 +15,20 @@
  *   - High-value purchase requests → the General Secretary and Finance's HOD
  *   The Procurement desk keeps in-app notifications only.
  *
+ * Approver digest (2026-12-02)
+ *   Department desk emails (Lead / HOD: floats, reconciliations, purchase
+ *   requests and awards, leave) are not sent one by one. They are queued in
+ *   email_digest_queue and sent as one summary at 08:00 and 14:00 Harare time,
+ *   listing only what is still waiting (see sendApproverDigests). People in
+ *   INSTANT_EMAIL_USER_IDS keep one email per request. APPROVER_DIGEST=off in
+ *   .env goes back to one email per request for everyone.
+ *
  * Finance desk — "a float or purchase request for your department" (2026-11-17)
  *   Each department's float and purchase requests are followed by named Finance
- *   staff (FINANCE_DESK below): one message when a request is raised, and one
- *   when it reaches Finance. To the department's Finance officer(s), copied to
- *   Bryne Nhendere and Abraham Zvinoitavamwe. Switch off with
+ *   staff (FINANCE_DESK below): one message when a request reaches Finance.
+ *   The extra "a request was raised" message stopped 2026-12-02 (volume);
+ *   FINANCE_DESK_RAISED_EMAILS=on in .env brings it back. To the department's Finance officer(s), no CC
+ *   (copies to Bryne and Abraham stopped 2026-11-19). Switch off with
  *   FINANCE_DESK_EMAILS=off in .env.
  *
  * Requesters — "your request was decided"
@@ -38,6 +47,7 @@ const leaveApproval = require('./leaveApproval.service');
 const emailService = require('./email.service');
 
 const GS_JOB_TITLE = 'General Secretary';
+
 const HIGH_VALUE = 'PENDING_HIGH_VALUE_APPROVAL';
 const DEPT_DESK_ROLES = [ROLES.PROGRAM_LEAD, ROLES.HEAD_OF_PROGRAMS];
 
@@ -54,15 +64,34 @@ const KINDS = {
  * Finance staff who follow each department's float and purchase requests, by
  * user id (ids, not addresses, so a changed email follows the account).
  *   CPJS → Chenai Chitumba          HSD → Patience Kasirori, Sean Mkosana
- *   AHR  → Tatenda Muchena          all copied to Bryne Nhendere and Abraham Zvinoitavamwe
+ *   AHR  → Tatenda Muchena
+ * No CC: Bryne Nhendere and Abraham Zvinoitavamwe were copied until 2026-11-19,
+ * when the user asked for those copies to stop.
  */
-const FINANCE_DESK_CC = [87, 88];
+const FINANCE_DESK_CC = [];
 const FINANCE_DESK = {
   CPJS: { to: [150], cc: FINANCE_DESK_CC },
   HSD: { to: [145, 90], cc: FINANCE_DESK_CC },
   AHR: { to: [91], cc: FINANCE_DESK_CC }
 };
 const financeDeskEnabled = () => String(process.env.FINANCE_DESK_EMAILS || 'on').toLowerCase() !== 'off';
+const financeDeskRaisedEnabled = () => String(process.env.FINANCE_DESK_RAISED_EMAILS || 'off').toLowerCase() === 'on';
+
+/**
+ * Approvers who still get one email per request instead of the twice-daily
+ * digest (user decision 2026-12-02: they are happy with the volume).
+ *   115 Wilfred Dimingu (General Secretary)   86 Tafadzwa Chakuzira (Finance HOD)
+ */
+const INSTANT_EMAIL_USER_IDS = [115, 86];
+const approverDigestEnabled = () => String(process.env.APPROVER_DIGEST || 'on').toLowerCase() !== 'off';
+
+// Where each kind of queued item is approved, and the table holding its status.
+const DIGEST_KINDS = {
+  float: { table: 'requests', page: 'Finance > Approvals', link: '/finance/approvals' },
+  reconciliation: { table: 'requests', page: 'Finance > Reconciliation', link: '/finance/reconciliation' },
+  proc_request: { table: 'proc_requests', page: 'Procurement > Requests', link: '/procurement/requests' },
+  leave: { table: 'hr_leave_requests', page: 'HR > Leave', link: '/hr/leave' }
+};
 
 const money = (amount) => `USD ${Number(amount || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 const fullName = (row) => `${row.first_name} ${row.last_name}`;
@@ -182,14 +211,95 @@ class WorkflowEmailService {
     ];
   }
 
-  /** One email per person, however many of the lists they appear on. */
+  /**
+   * One email per person, however many of the lists they appear on.
+   * mail.digest ({ kind, refId, statuses, row }) marks a department-desk email:
+   * it is queued for the approver digest instead of sent, unless the person
+   * is in INSTANT_EMAIL_USER_IDS or the queue cannot be written.
+   */
   async _sendToAll(recipients, mail, excludeIds = []) {
+    const { digest, ...message } = mail;
     const seen = new Set(excludeIds.filter(Boolean).map(Number));
     for (const person of recipients) {
       if (seen.has(Number(person.id))) continue;
       seen.add(Number(person.id));
-      await emailService.send({ ...mail, to: person.email });
+      if (digest && approverDigestEnabled() && !INSTANT_EMAIL_USER_IDS.includes(Number(person.id))
+          && await this._queueForDigest(person, digest)) continue;
+      await emailService.send({ ...message, to: person.email });
     }
+  }
+
+  /** True when queued; false (so the caller sends at once) if the queue is unavailable. */
+  async _queueForDigest(person, { kind, refId, statuses, row }) {
+    try {
+      await query(
+        `INSERT INTO email_digest_queue
+           (user_id, email, kind, ref_id, waiting_statuses, item_type, reference, raised_by, amount, page)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [person.id, person.email, kind, refId, statuses.join(','), row.type,
+          row.reference ?? null, row.raisedBy ?? null, row.amount ?? null, DIGEST_KINDS[kind].page]
+      );
+      return true;
+    } catch (err) {
+      console.error(`[WorkflowEmail] Could not queue digest item, sending now: ${err.message}`);
+      return false;
+    }
+  }
+
+  /**
+   * Send each approver one summary of their queued items that are still
+   * waiting at the stage they were queued for. Items decided in the meantime
+   * are dropped silently. Called by the approver digest scheduler.
+   */
+  async sendApproverDigests(slotLabel) {
+    const queued = await query('SELECT * FROM email_digest_queue WHERE sent_at IS NULL ORDER BY id');
+    if (!queued.length) return { people: 0, emails: 0 };
+    // Current status of every queued item, one query per table.
+    const status = {};
+    for (const [kind, cfg] of Object.entries(DIGEST_KINDS)) {
+      const ids = [...new Set(queued.filter((q) => q.kind === kind).map((q) => q.ref_id))];
+      if (!ids.length) continue;
+      const rows = await query(`SELECT id, status FROM ${cfg.table} WHERE id IN (${ids.map(() => '?').join(', ')})`, ids);
+      for (const r of rows) status[`${kind}:${r.id}`] = r.status;
+    }
+    const byUser = new Map();
+    for (const q of queued) {
+      if (!byUser.has(q.user_id)) byUser.set(q.user_id, []);
+      byUser.get(q.user_id).push(q);
+    }
+    let emails = 0;
+    for (const items of byUser.values()) {
+      const seen = new Set();
+      const waiting = items.filter((q) => {
+        const key = `${q.kind}:${q.ref_id}`;
+        if (seen.has(key) || !q.waiting_statuses.split(',').includes(status[key])) return false;
+        seen.add(key);
+        return true;
+      });
+      if (waiting.length) {
+        const pages = [...new Set(waiting.map((q) => q.page))];
+        const sections = pages.map((page) => ({
+          title: `In ${page}`,
+          columns: ['Reference', 'Type', 'Raised by', 'Amount'],
+          rows: waiting.filter((q) => q.page === page).map((q) => [q.reference || '-', q.item_type, q.raised_by || '-', q.amount || '-'])
+        }));
+        const firstKind = Object.keys(DIGEST_KINDS).find((k) => DIGEST_KINDS[k].page === pages[0]);
+        const n = waiting.length;
+        await emailService.send({
+          to: items[0].email,
+          subject: `${n} item${n === 1 ? '' : 's'} waiting for your approval (${slotLabel} summary)`,
+          heading: `${n} item${n === 1 ? ' is' : 's are'} waiting for your approval`,
+          tone: 'action',
+          intro: 'Instead of one email per request, approvals now arrive as a summary twice a day. '
+            + 'These requests reached your desk since the last summary and are still waiting. Please review them in ERP Connect.',
+          sections,
+          link: DIGEST_KINDS[firstKind].link
+        });
+        emails += 1;
+      }
+      await query(`UPDATE email_digest_queue SET sent_at = NOW() WHERE id IN (${items.map(() => '?').join(', ')})`, items.map((q) => q.id));
+    }
+    return { people: byUser.size, emails };
   }
 
   /** The Finance followers of a department: { code, to: [emails], cc: [emails] } or null. */
@@ -226,6 +336,7 @@ class WorkflowEmailService {
     // A request sent straight back to Finance is "ready for Finance", whatever the caller said.
     const atFinance = ['PENDING_FINANCE_APPROVAL', 'PENDING_FINAL_FINANCE'].includes(record.status);
     const raised = stage === 'raised' && !atFinance;
+    if (raised && !financeDeskRaisedEnabled()) return;
     await emailService.send({
       to: desk.to,
       cc: desk.cc,
@@ -283,7 +394,11 @@ class WorkflowEmailService {
       tone: 'action',
       intro: `${fullName(record)} has submitted a ${copy.label} that is waiting for your department's approval. Please review it, then approve or reject it.`,
       details: this._baseDetails(record, copy.label),
-      link: copy.approvalsLink
+      link: copy.approvalsLink,
+      digest: {
+        kind, refId: requestId, statuses: deskStatuses,
+        row: { type: capitalise(copy.label), reference: record.code, raisedBy: fullName(record), amount: money(record.amount) }
+      }
     }, [record.requester_id]);
   }
 
@@ -395,7 +510,11 @@ class WorkflowEmailService {
     ];
   }
 
-  /** Whoever the leave routing names as approver: department Lead/HOD, or the General Secretary. */
+  /**
+   * Whoever the leave routing names as approver: the department Lead/HOD, or
+   * the General Secretary (Heads of Department and the staff in
+   * leaveApproval.GS_APPROVED_LEAVE_USER_IDS).
+   */
   async _leaveApprovers(record) {
     if (isGsTrackRole(record.requester_role)) return this._generalSecretary();
     const target = await leaveApproval.resolveApprover({
@@ -416,7 +535,16 @@ class WorkflowEmailService {
       tone: 'action',
       intro: `${fullName(record)} has submitted a leave request that is waiting for your approval. Please review it, then approve or reject it.`,
       details: this._leaveDetails(record),
-      link: '/hr/leave'
+      link: '/hr/leave',
+      digest: {
+        kind: 'leave', refId: leaveRequestId, statuses: ['PENDING'],
+        row: {
+          type: record.leave_name,
+          reference: `${record.start_date} to ${record.end_date}`,
+          raisedBy: fullName(record),
+          amount: `${Number(record.days_requested)} day${Number(record.days_requested) === 1 ? '' : 's'}`
+        }
+      }
     }, [record.requester_id]);
   }
 
@@ -509,6 +637,9 @@ class WorkflowEmailService {
       ...this._baseDetails({ ...record, amount: record.awarded_amount ?? record.amount }, label),
       ['Supplier', record.suppliers]
     ];
+    const procRow = (type) => ({
+      type, reference: record.code, raisedBy: fullName(record), amount: money(record.awarded_amount ?? record.amount)
+    });
 
     if (record.status === HIGH_VALUE && wasHighValue) {
       if (lastStep?.action === 'HIGH_VALUE_APPROVED') await this._highValueSeatApproved(requestId, record, actorName, actorId, details, link);
@@ -531,7 +662,8 @@ class WorkflowEmailService {
           heading: 'A purchase request is on your desk',
           tone: 'action',
           intro: `${fullName(record)} has submitted a purchase request that is waiting for your department's approval. Please review it, then approve or reject it.`,
-          details, link
+          details, link,
+          digest: { kind: 'proc_request', refId: requestId, statuses: ['PENDING_DEPT_APPROVAL'], row: procRow('Purchase request') }
         }, [record.requester_id]);
         break;
 
@@ -564,7 +696,8 @@ class WorkflowEmailService {
           heading: 'A purchase award is waiting for your confirmation',
           tone: 'action',
           intro: 'Procurement has awarded this purchase request. Please check the award against what was requested, then confirm it or send it back.',
-          details, link
+          details, link,
+          digest: { kind: 'proc_request', refId: requestId, statuses: ['PENDING_DEPT_CONFIRMATION'], row: procRow('Purchase award to confirm') }
         }, [record.requester_id, actorId]);
         break;
 

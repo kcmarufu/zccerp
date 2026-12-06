@@ -1240,6 +1240,16 @@ export interface ProcRequestItem {
   is_available?: number;
 }
 
+/** One supplier's share of one requested item, in the supplier's quoted terms. */
+export interface ProcItemAward {
+  request_item_id: number;
+  quotation_id: number;
+  quantity: number;
+  unit_price: number;
+  line_total: number;
+  vendor_name?: string;
+}
+
 /**
  * One line of a supplier's quotation. Either priced against a requested item
  * (`request_item_id` set) or keyed in by the Procurement team (`is_manual`),
@@ -1304,6 +1314,8 @@ export interface ProcRequest {
   updated_at: string;
   items?: ProcRequestItem[];
   quotations?: ProcQuotation[];
+  /** Who supplies what: one row per item and supplier (an item may be shared). */
+  item_awards?: ProcItemAward[];
   approvalTrail?: any[];             // used in some pages
   // ── Workflow v2 (purchase request → float requisition) ──
   /** 2 = unified flow: department confirmation, float generated, batch payments. */
@@ -1383,6 +1395,8 @@ export interface ProcQuotation {
    * the value of those lines. Null when the whole quotation was selected.
    */
   awarded_amount?: number | string | null;
+  /** VAT / other charges included in awarded_amount for a split award; null = not paid. */
+  other_charges_awarded?: number | string | null;
   is_prequalified?: boolean;    // used in some pages
   vendor_category?: string | null;
   antiterror_verified?: boolean | number | null;

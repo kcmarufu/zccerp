@@ -251,8 +251,16 @@ export const downloadPurchaseOrderPDF = (request: any, filename: string): void =
 export const buildPurchaseOrderHTML = (request: any, supplierQuotation?: any, poSuffix = '', pageLabel = ''): string => {
   const quotations: any[] = request.quotations || [];
   const selectedQuot: any = supplierQuotation || quotations.find((q: any) => q.is_selected);
+  // Each supplier's share of each item (an item may be shared between
+  // suppliers). A share is in the supplier's quoted terms, so the PO prints the
+  // quantity and price that supplier agreed to.
+  const awards: any[] = request.item_awards || [];
+  const shareOf = (item: any) => selectedQuot
+    ? awards.find((a: any) => Number(a.request_item_id) === Number(item.id) && Number(a.quotation_id) === Number(selectedQuot.id))
+    : undefined;
   const items: any[] = supplierQuotation
-    ? (request.items || []).filter((it: any) => Number(it.actual_quotation_id) === Number(supplierQuotation.id))
+    ? (request.items || []).filter((it: any) => shareOf(it)
+        || (!awards.some((a: any) => Number(a.request_item_id) === Number(it.id)) && Number(it.actual_quotation_id) === Number(supplierQuotation.id)))
     : (request.items || []);
   const reqCode = `${request.request_code}${poSuffix}`;
 
@@ -277,22 +285,47 @@ export const buildPurchaseOrderHTML = (request: any, supplierQuotation?: any, po
   const currency = /^[A-Z]{3}$/.test(rawCurrency) ? rawCurrency : 'USD';
   const money = (n: number) => `${currency === 'USD' ? '$' : `${currency} `}${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
+  // VAT / other charges: lines on the quotation tied to no item. A whole
+  // quotation pays them as quoted; a split-award supplier only when
+  // Procurement chose to, at other_charges_awarded.
+  const otherChargeRows = (): string => {
+    if (!selectedQuot) return '';
+    const lines = (selectedQuot.items || []).filter((l: any) => l.request_item_id == null && Number(l.is_available) === 1);
+    if (!lines.length) return '';
+    const split = selectedQuot.awarded_amount != null;
+    if (split && selectedQuot.other_charges_awarded == null) return '';
+    const amount = split
+      ? Number(selectedQuot.other_charges_awarded)
+      : lines.reduce((t: number, l: any) => t + Number(l.total_price ?? Number(l.quantity || 0) * Number(l.unit_price || 0)), 0);
+    if (!amount) return '';
+    const label = lines.map((l: any) => l.description).filter(Boolean).join(', ') || 'VAT / other charges';
+    return `<tr>
+      <td></td>
+      <td>${label}${split ? ' <em>(on the items awarded)</em>' : ''}</td>
+      <td>—</td><td align="right">1</td><td>lot</td>
+      <td align="right">${money(amount)}</td>
+      <td align="right">${money(amount)}</td>
+    </tr>`;
+  };
+
   const itemRows = items.map((item: any, i: number) => {
     const unavailable = item.actual_quotation_id != null && Number(item.is_available) === 0;
-    const unitPrice = item.actual_unit_price == null ? null : Number(item.actual_unit_price);
-    const lineTotal = item.actual_total == null
+    const share = shareOf(item);
+    const unitPrice = share ? Number(share.unit_price) : item.actual_unit_price == null ? null : Number(item.actual_unit_price);
+    const lineTotal = share ? Number(share.line_total) : item.actual_total == null
       ? (unitPrice == null ? null : unitPrice * Number(item.quantity || 1))
       : Number(item.actual_total);
+    const quantity = share ? Number(share.quantity) : Number(item.quantity || 1);
     return `<tr${unavailable ? ' style="color:#999"' : ''}>
       <td>${i + 1}</td>
       <td>${item.item_description || item.description || '—'}${unavailable ? ' <em>(not supplied)</em>' : ''}</td>
       <td>${item.specifications || '—'}</td>
-      <td align="right">${Number(item.quantity || 1)}</td>
+      <td align="right">${quantity}</td>
       <td>${item.unit || item.unit_of_measure || 'pcs'}</td>
       <td align="right">${unitPrice == null ? '—' : money(unitPrice)}</td>
       <td align="right">${lineTotal == null ? '—' : money(lineTotal)}</td>
     </tr>`;
-  }).join('');
+  }).join('') + otherChargeRows();
 
   const supplierName = selectedQuot ? (selectedQuot.vendor_name || selectedQuot.vendor_company || 'selected supplier') : '';
   const grandTotalLabel = selectedQuot

@@ -7,11 +7,17 @@
  *   PROGRAM_LEAD
  *     → the Head of Department of their department (a Lead does not approve a fellow Lead)
  *   either of the above → fallback to ADMIN when the department has no one to approve
- *   HEAD_OF_PROGRAMS → any ADMIN
+ *   HEAD_OF_PROGRAMS → any ADMIN (the General Secretary's desk)
+ *   GS_APPROVED_LEAVE_USER_IDS (Kudzai Gwamanda) → any ADMIN, as for a HOD
  *   ADMIN            → any other ADMIN (self-approval blocked)
  *
- * There is no override: the HR Office (Admin & HR HOD/Lead) and the Super
- * Admin follow the same table as everyone else (user decision 2026-11-17).
+ * Named staff routed to the General Secretary (GS_APPROVED_LEAVE_USER_IDS) skip
+ * their department and go to the Super Admin desk, like a Head of Department.
+ *
+ * The HR Office overrides the table (user decision 2026-12-06): a Super Admin,
+ * and the HOD and Lead of Admin & HR, may approve anyone's leave but their own.
+ * Their queue is split in two: "My department" (what the table routes to them)
+ * and "All departments" (everything they may approve).
  *
  * The service exposes:
  *   - resolveApprover(requester)         — for create-time validation / display
@@ -20,7 +26,16 @@
  */
 
 const { query } = require('../config/database');
-const { ROLES } = require('../config/roles');
+const { ROLES, hasFullHrAccess } = require('../config/roles');
+
+// Staff whose leave is approved by the General Secretary instead of their own
+// department (user decision 2026-12-06). By user id, so a rename or a second
+// person with the same name cannot change who it covers.
+//   124 Kudzai Gwamanda (AHR)
+const GS_APPROVED_LEAVE_USER_IDS = [124];
+
+const isGsApprovedLeaveUser = (userId) =>
+  GS_APPROVED_LEAVE_USER_IDS.includes(Number(userId));
 
 const NON_PRIVILEGED_ROLES = [
   ROLES.GENERAL_USER,
@@ -66,7 +81,7 @@ async function resolveApprover({ userId, role, departmentId }) {
     };
   }
 
-  if (role === ROLES.HEAD_OF_PROGRAMS) {
+  if (role === ROLES.HEAD_OF_PROGRAMS || isGsApprovedLeaveUser(userId)) {
     return {
       approverRoles: [ROLES.ADMIN],
       approverDepartmentId: null,
@@ -111,6 +126,7 @@ async function resolveApprover({ userId, role, departmentId }) {
  *   HOD    → a Super Admin
  *   Admin  → another Super Admin
  *   (a department with nobody to approve falls back to a Super Admin)
+ * and a Super Admin may approve anyone's leave but their own.
  */
 async function assertCanApprove(approver, requester) {
   if (!approver || !approver.role) {
@@ -122,6 +138,11 @@ async function assertCanApprove(approver, requester) {
   if (approver.id && requester.userId && Number(approver.id) === Number(requester.userId)) {
     throw new Error('You cannot approve your own leave request');
   }
+
+  // The HR Office (a Super Admin, or the HOD or Lead of Admin & HR) approves
+  // leave in every department (user decision 2026-12-06). The approver must
+  // carry department_code for the Admin & HR check to work.
+  if (hasFullHrAccess(approver)) return;
 
   const target = await resolveApprover(requester);
 
@@ -146,10 +167,15 @@ async function assertCanApprove(approver, requester) {
 
 /**
  * Build a parameterised WHERE fragment + params for "PENDING requests that
- * this approver can act on". Returns { sql, params }. Mirrors
- * resolveApprover/assertCanApprove exactly, so the queue never offers a
- * request the approve call would refuse. `scope` is accepted for backward
- * compatibility and ignored: nobody approves outside the routing table.
+ * this approver can act on". Returns { sql, params }.
+ *
+ *   scope 'department' → what the routing table sends to this approver
+ *                        ("My department" in the UI)
+ *   scope 'all'        → for the HR Office only: every request but their own
+ *                        ("All departments" in the UI)
+ *
+ * Both views stay within what assertCanApprove allows, so the queue never
+ * offers a request the approve call would refuse.
  *
  * Intended to be appended to an existing WHERE clause.
  *   joins required: hr_leave_requests lr
@@ -164,16 +190,24 @@ function pendingForApproverWhereClause(approver, scope = 'department') {
 
   const reqRole = 'COALESCE(req_r.role_name, ?)';   // no user link → ordinary staff
   const notMe   = '(req_u.id IS NULL OR req_u.id <> ?)';
+  const gsIds   = GS_APPROVED_LEAVE_USER_IDS.map(() => '?').join(', ');
+  // Staff routed to the General Secretary leave their department's queue.
+  const notGsRouted = `(req_u.id IS NULL OR req_u.id NOT IN (${gsIds}))`;
+
+  // ── HR Office, "All departments": everyone but themselves ───────────────
+  if (scope === 'all' && hasFullHrAccess(approver)) {
+    return { sql: notMe, params: [approver.id] };
+  }
 
   // ── Department Lead: own department's staff (not Leads, HODs or Admins) ──
   if (approver.role === ROLES.PROGRAM_LEAD) {
     if (!approver.department_id) return { sql: '1 = 0', params: [] };
     return {
-      sql: `(e.department_id = ? AND ${reqRole} NOT IN (?, ?, ?) AND ${notMe})`,
+      sql: `(e.department_id = ? AND ${reqRole} NOT IN (?, ?, ?) AND ${notMe} AND ${notGsRouted})`,
       params: [
         approver.department_id, ROLES.GENERAL_USER,
         ROLES.PROGRAM_LEAD, ROLES.HEAD_OF_PROGRAMS, ROLES.ADMIN,
-        approver.id,
+        approver.id, ...GS_APPROVED_LEAVE_USER_IDS,
       ],
     };
   }
@@ -182,36 +216,36 @@ function pendingForApproverWhereClause(approver, scope = 'department') {
   if (approver.role === ROLES.HEAD_OF_PROGRAMS) {
     if (!approver.department_id) return { sql: '1 = 0', params: [] };
     return {
-      sql: `(e.department_id = ? AND ${reqRole} NOT IN (?, ?) AND ${notMe})`,
+      sql: `(e.department_id = ? AND ${reqRole} NOT IN (?, ?) AND ${notMe} AND ${notGsRouted})`,
       params: [
         approver.department_id, ROLES.GENERAL_USER,
         ROLES.HEAD_OF_PROGRAMS, ROLES.ADMIN,
-        approver.id,
+        approver.id, ...GS_APPROVED_LEAVE_USER_IDS,
       ],
     };
   }
 
-  // ── Super Admin: every HOD, other Super Admins, and the fallback cases ──
+  // ── Super Admin, "My department": what the table routes to a Super Admin —
+  // Heads of Department, other Super Admins, the staff named above, and
+  // anyone whose department has nobody to approve them. ─────────────────────
   if (approver.role === ROLES.ADMIN) {
-    const noOneInDept = (roles) => `NOT EXISTS (
-            SELECT 1 FROM users u2
-            JOIN roles r2 ON u2.role_id = r2.id
-            WHERE u2.department_id = e.department_id
-              AND r2.role_name IN (${roles.map(() => '?').join(', ')})
-              AND u2.is_active = TRUE
-          )`;
+    const hasDeptApprover = (rolesSql) => `EXISTS (
+      SELECT 1 FROM users du JOIN roles dr ON du.role_id = dr.id
+       WHERE du.department_id = e.department_id AND du.is_active = TRUE
+         AND dr.role_name IN (${rolesSql}))`;
     return {
-      sql: `(
-        req_r.role_name = ?
-        OR (req_r.role_name = ? AND req_u.id <> ?)
-        OR (req_r.role_name = ? AND ${noOneInDept([ROLES.HEAD_OF_PROGRAMS])})
-        OR (${reqRole} NOT IN (?, ?, ?)
-            AND ${noOneInDept([ROLES.PROGRAM_LEAD, ROLES.HEAD_OF_PROGRAMS])})
-      )`,
+      sql: `(${notMe} AND (
+              ${reqRole} IN (?, ?)
+              OR req_u.id IN (${gsIds})
+              OR e.department_id IS NULL
+              OR (${reqRole} = ? AND NOT ${hasDeptApprover('?')})
+              OR (${reqRole} NOT IN (?, ?, ?) AND NOT ${hasDeptApprover('?, ?')})
+            ))`,
       params: [
-        ROLES.HEAD_OF_PROGRAMS,
-        ROLES.ADMIN, approver.id,
-        ROLES.PROGRAM_LEAD, ROLES.HEAD_OF_PROGRAMS,
+        approver.id,
+        ROLES.GENERAL_USER, ROLES.HEAD_OF_PROGRAMS, ROLES.ADMIN,
+        ...GS_APPROVED_LEAVE_USER_IDS,
+        ROLES.GENERAL_USER, ROLES.PROGRAM_LEAD, ROLES.HEAD_OF_PROGRAMS,
         ROLES.GENERAL_USER, ROLES.PROGRAM_LEAD, ROLES.HEAD_OF_PROGRAMS, ROLES.ADMIN,
         ROLES.PROGRAM_LEAD, ROLES.HEAD_OF_PROGRAMS,
       ],
@@ -240,6 +274,8 @@ function humanRoles(roles) {
 
 module.exports = {
   NON_PRIVILEGED_ROLES,
+  GS_APPROVED_LEAVE_USER_IDS,
+  isGsApprovedLeaveUser,
   resolveApprover,
   assertCanApprove,
   pendingForApproverWhereClause,
