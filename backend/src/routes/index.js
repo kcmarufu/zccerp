@@ -25,6 +25,7 @@ const procurementController = require('../controllers/procurement.controller');
 const timesheetController = require('../controllers/timesheet.controller');
 const timesheetExportController = require('../controllers/timesheetExport.controller');
 const insightsController = require('../controllers/insights.controller');
+const meController = require('../controllers/me.controller');
 const notificationService = require('../services/notification.service');
 
 // Middleware
@@ -534,6 +535,74 @@ router.put('/timesheets/:id', authenticateToken, timesheetController.saveTimeshe
 router.post('/timesheets/:id/submit', authenticateToken, timesheetController.submitTimesheet.bind(timesheetController));
 router.post('/timesheets/:id/action', authenticateToken, timesheetController.actOnTimesheet.bind(timesheetController));
 router.post('/timesheets/:id/reopen', authenticateToken, timesheetController.reopenTimesheet.bind(timesheetController));
+
+// ============================================================================
+// MONITORING & EVALUATION (M&E)
+// ============================================================================
+// Departmentalised: the Super Admin sees every department; everyone else sees
+// their own department and organisation-wide plans, plus any activity they are
+// personally responsible for (VIEW_ME). These permissions are the route-level gate only — me.service re-checks the
+// department (HSD/CPJS authors) and ownership (the activity's responsible
+// person, in any department) against the row being changed.
+// Literal segments (/plans/tree) are declared before /plans/:id.
+
+const ME_VIEW = requirePermission(PERMISSIONS.VIEW_ME);
+const ME_CREATE = requirePermission(PERMISSIONS.CREATE_ME_PLAN);
+const ME_EDIT = requirePermission(PERMISSIONS.EDIT_ME_PLAN);
+const ME_RECORD = requirePermission(PERMISSIONS.RECORD_ME_IMPLEMENTATION);
+const ME_SETTINGS = requirePermission(PERMISSIONS.MANAGE_ME_SETTINGS);
+
+router.get('/me/context', authenticateToken, ME_VIEW, meController.getContext);
+router.get('/me/lookups', authenticateToken, ME_VIEW, meController.getLookups);
+// Home overview: Super Admin sees every department (optionally ?department_id=), others their own.
+router.get('/me/overview', authenticateToken, ME_VIEW, meController.overview);
+
+// Plans — the pyramid
+router.get('/me/plans', authenticateToken, ME_VIEW, meController.listPlans);
+router.get('/me/plans/tree', authenticateToken, ME_VIEW, meController.getPlanTree);
+router.post('/me/plans', authenticateToken, ME_CREATE, meController.createPlan);
+router.get('/me/plans/:id', authenticateToken, ME_VIEW, meController.getPlan);
+router.put('/me/plans/:id', authenticateToken, ME_EDIT, meController.updatePlan);
+router.delete('/me/plans/:id', authenticateToken, ME_EDIT, meController.deletePlan);
+
+// Results framework: plan -> outcomes -> outputs -> activities
+router.get('/me/plans/:id/framework', authenticateToken, ME_VIEW, meController.getFramework);
+router.post('/me/plans/:id/outcomes', authenticateToken, ME_EDIT, meController.createOutcome);
+router.put('/me/outcomes/:id', authenticateToken, ME_EDIT, meController.updateOutcome);
+router.delete('/me/outcomes/:id', authenticateToken, ME_EDIT, meController.deleteOutcome);
+router.post('/me/outcomes/:id/outputs', authenticateToken, ME_EDIT, meController.createOutput);
+router.put('/me/outputs/:id', authenticateToken, ME_EDIT, meController.updateOutput);
+router.delete('/me/outputs/:id', authenticateToken, ME_EDIT, meController.deleteOutput);
+router.post('/me/outputs/:id/activities', authenticateToken, ME_EDIT, meController.createActivity);
+
+// Activities
+router.get('/me/activities', authenticateToken, ME_VIEW, meController.listActivities);
+router.get('/me/activities/:id', authenticateToken, ME_VIEW, meController.getActivity);
+router.put('/me/activities/:id', authenticateToken, ME_EDIT, meController.updateActivity);
+router.put('/me/activities/:id/status', authenticateToken, ME_RECORD, meController.setActivityStatus);
+router.delete('/me/activities/:id', authenticateToken, ME_EDIT, meController.deleteActivity);
+
+// Schedules — the responsible person may schedule their own activity
+router.get('/me/activities/:id/schedules', authenticateToken, ME_VIEW, meController.getSchedules);
+router.post('/me/activities/:id/schedules', authenticateToken, ME_RECORD, meController.createSchedule);
+router.put('/me/schedules/:id', authenticateToken, ME_RECORD, meController.updateSchedule);
+router.delete('/me/schedules/:id', authenticateToken, ME_RECORD, meController.deleteSchedule);
+
+// Implementation (monthly actuals + participant breakdown)
+router.get('/me/activities/:id/implementation', authenticateToken, ME_VIEW, meController.getImplementation);
+router.put('/me/activities/:id/implementation', authenticateToken, ME_RECORD, meController.saveImplementation);
+router.delete('/me/implementation/:id', authenticateToken, ME_RECORD, meController.deleteImplementation);
+
+// Indicator categories (disaggregation buckets) — Super Admin edits
+router.get('/me/indicator-categories', authenticateToken, ME_VIEW, meController.listCategories);
+router.post('/me/indicator-categories', authenticateToken, ME_SETTINGS, meController.createCategory);
+router.put('/me/indicator-categories/:id', authenticateToken, ME_SETTINGS, meController.updateCategory);
+
+// Reports — derived on request, never stored. ?scope=self|tree (default tree)
+router.get('/me/plans/:id/reports/monthly-overview', authenticateToken, ME_VIEW, meController.monthlyOverview);
+router.get('/me/plans/:id/reports/budget-register', authenticateToken, ME_VIEW, meController.budgetRegister);
+router.get('/me/plans/:id/reports/scheduling-required', authenticateToken, ME_VIEW, meController.schedulingRequired);
+router.get('/me/plans/:id/reports/rollup', authenticateToken, ME_VIEW, meController.rollup);
 
 // ============================================================================
 // LOOKUP ROUTES

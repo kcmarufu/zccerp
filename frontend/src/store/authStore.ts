@@ -51,7 +51,13 @@ const ROLE_PERMISSIONS: Record<UserRole, string[]> = {
     'manage_quotations',
     'manage_vendors',
     'committee_review',
-    'proc_finance_approve'
+    'proc_finance_approve',
+    // M&E (department/ownership narrowing: utils/meAccess.ts)
+    'view_me',
+    'create_me_plan',
+    'edit_me_plan',
+    'record_me_implementation',
+    'manage_me_settings'
   ],
   GENERAL_USER: [
     'create_request',
@@ -63,7 +69,10 @@ const ROLE_PERMISSIONS: Record<UserRole, string[]> = {
     'view_reports',
     // Procurement: can create and view own purchase requests
     'create_purchase_request',
-    'view_purchase_requests'
+    'view_purchase_requests',
+    // M&E (department/ownership narrowing: utils/meAccess.ts)
+    'view_me',
+    'record_me_implementation'
   ],
   PROGRAM_LEAD: [
     'create_request',
@@ -82,7 +91,12 @@ const ROLE_PERMISSIONS: Record<UserRole, string[]> = {
     'export_data',
     // Procurement: dept-level approval only
     'view_purchase_requests',
-    'approve_purchase_request'
+    'approve_purchase_request',
+    // M&E (department/ownership narrowing: utils/meAccess.ts)
+    'view_me',
+    'create_me_plan',
+    'edit_me_plan',
+    'record_me_implementation'
   ],
   HEAD_OF_PROGRAMS: [
     // Heads of Department raise their own floats and purchase requests; those
@@ -103,7 +117,12 @@ const ROLE_PERMISSIONS: Record<UserRole, string[]> = {
     // Procurement: dept-level approval, plus their own requests
     'create_purchase_request',
     'view_purchase_requests',
-    'approve_purchase_request'
+    'approve_purchase_request',
+    // M&E (department/ownership narrowing: utils/meAccess.ts)
+    'view_me',
+    'create_me_plan',
+    'edit_me_plan',
+    'record_me_implementation'
   ],
   FINANCE_CLERK: [
     'view_all_requests',
@@ -118,7 +137,10 @@ const ROLE_PERMISSIONS: Record<UserRole, string[]> = {
     // Procurement: finance-level and final approval
     'view_purchase_requests',
     'approve_purchase_request',
-    'proc_finance_approve'
+    'proc_finance_approve',
+    // M&E (department/ownership narrowing: utils/meAccess.ts)
+    'view_me',
+    'record_me_implementation'
   ],
   PROCUREMENT_OFFICER: [
     'view_purchase_requests',
@@ -126,13 +148,19 @@ const ROLE_PERMISSIONS: Record<UserRole, string[]> = {
     'manage_vendors',
     'view_reports',
     'view_budget_lines',
-    'export_data'
+    'export_data',
+    // M&E (department/ownership narrowing: utils/meAccess.ts)
+    'view_me',
+    'record_me_implementation'
   ],
   PROCUREMENT_COMMITTEE: [
     'view_purchase_requests',
     'committee_review',
     'view_reports',
-    'view_budget_lines'
+    'view_budget_lines',
+    // M&E (department/ownership narrowing: utils/meAccess.ts)
+    'view_me',
+    'record_me_implementation'
   ]
 };
 

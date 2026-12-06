@@ -76,6 +76,14 @@ const LoeManagementPage = React.lazy(() => import('./pages/timesheets/LoeManagem
 const TimesheetReportsPage = React.lazy(() => import('./pages/timesheets/TimesheetReportsPage'));
 const TimesheetSettingsPage = React.lazy(() => import('./pages/timesheets/TimesheetSettingsPage'));
 
+// M&E Module Pages (lazy load)
+const MePlansPage = React.lazy(() => import('./pages/me/MePlansPage'));
+const MePlanDetailPage = React.lazy(() => import('./pages/me/MePlanDetailPage'));
+const MeActivityPage = React.lazy(() => import('./pages/me/MeActivityPage'));
+const MeMyActivitiesPage = React.lazy(() => import('./pages/me/MeMyActivitiesPage'));
+const MeSettingsPage = React.lazy(() => import('./pages/me/MeSettingsPage'));
+const MeDashboardPage = React.lazy(() => import('./pages/me/MeDashboardPage'));
+
 // Types
 import { UserRole } from './types';
 
@@ -290,8 +298,16 @@ const App: React.FC = () => {
                       <Route path="/grants/*" element={<ComingSoonPage module="Grants & Partners" />} />
                       <Route path="/compliance" element={<ComingSoonPage module="Compliance & Audit" />} />
                       <Route path="/compliance/*" element={<ComingSoonPage module="Compliance & Audit" />} />
-                      <Route path="/me" element={<ComingSoonPage module="Monitoring & Evaluation" />} />
-                      <Route path="/me/*" element={<ComingSoonPage module="Monitoring & Evaluation" />} />
+                      {/* M&E MODULE — every signed-in user views (view_me); the API
+                          decides who may change each plan and activity. */}
+                      <Route path="/me" element={<Navigate to="/me/dashboard" replace />} />
+                      <Route path="/me/dashboard" element={<ProtectedRoute requiredPermission="view_me"><Suspense fallback={<div>Loading...</div>}><MeDashboardPage /></Suspense></ProtectedRoute>} />
+                      <Route path="/me/plans" element={<ProtectedRoute requiredPermission="view_me"><Suspense fallback={<div>Loading...</div>}><MePlansPage /></Suspense></ProtectedRoute>} />
+                      <Route path="/me/plans/:id" element={<ProtectedRoute requiredPermission="view_me"><Suspense fallback={<div>Loading...</div>}><MePlanDetailPage /></Suspense></ProtectedRoute>} />
+                      <Route path="/me/activities/:id" element={<ProtectedRoute requiredPermission="view_me"><Suspense fallback={<div>Loading...</div>}><MeActivityPage /></Suspense></ProtectedRoute>} />
+                      <Route path="/me/my-activities" element={<ProtectedRoute requiredPermission="view_me"><Suspense fallback={<div>Loading...</div>}><MeMyActivitiesPage /></Suspense></ProtectedRoute>} />
+                      <Route path="/me/settings" element={<ProtectedRoute requiredPermission="manage_me_settings"><Suspense fallback={<div>Loading...</div>}><MeSettingsPage /></Suspense></ProtectedRoute>} />
+                      <Route path="/me/*" element={<Navigate to="/me/plans" replace />} />
 
                       <Route path="/admin/overview" element={<ProtectedRoute allowedRoles={ADMIN_ROLES}><Suspense fallback={<div>Loading...</div>}><OverallAdminPage /></Suspense></ProtectedRoute>} />
                       <Route path="/admin/users" element={<ProtectedRoute allowedRoles={ADMIN_ROLES}><Suspense fallback={<div>Loading...</div>}><UserManagementPage /></Suspense></ProtectedRoute>} />

@@ -53,3 +53,6 @@ backend/uploads/*
 !backend/uploads/*/
 backend/uploads/*/*
 !backend/uploads/*/.gitkeep
+
+# Local database dumps (real data: never commit)
+/*.sql

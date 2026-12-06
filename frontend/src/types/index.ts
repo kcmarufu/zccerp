@@ -1829,3 +1829,510 @@ export interface TimesheetProjectSummaryRow {
   average_loe_percent: number;
   actual_percent: number;
 }
+
+// ============================================================================
+// MONITORING & EVALUATION (M&E)
+// ============================================================================
+// Mirrors backend/src/services/me.service.js and meReport.service.js.
+// Report figures are derived server-side on request; nothing is stored twice.
+
+export type MePlanLevel = 'STRATEGIC_3YR' | 'STRATEGIC_2YR' | 'ANNUAL' | 'SIX_MONTH' | 'QUARTERLY' | 'MONTHLY';
+export type MePlanStatus = 'DRAFT' | 'ACTIVE' | 'CLOSED';
+export type MeActivityStatus = 'NOT_SCHEDULED' | 'SCHEDULED' | 'IN_PROGRESS' | 'COMPLETED' | 'CANCELLED';
+export type MeScheduleStatus = 'TO_CONFIRM' | 'SCHEDULED' | 'DONE';
+export type MeProgressStatus = 'NOT_STARTED' | 'IN_PROGRESS' | 'COMPLETE';
+export type MeCategoryGroup = 'DEMOGRAPHIC' | 'STAKEHOLDER';
+export type MeReportScope = 'tree' | 'self';
+
+/** What the signed-in user may do in M&E (GET /me/context). */
+export interface MeContext {
+  user_id: number;
+  department_id: number;
+  department_code: string;
+  /** HSD/CPJS HOP or Lead, or Super Admin. */
+  can_author_plans: boolean;
+  can_manage_settings: boolean;
+  is_admin: boolean;
+  /** Super Admin only. Everyone else sees their own department + organisation-wide plans. */
+  can_view_all_departments: boolean;
+  plan_levels: MePlanLevel[];
+}
+
+export interface MeLookups {
+  departments: { id: number; department_name: string; department_code: string }[];
+  projects: { id: number; project_code: string; project_name: string; department_id: number | null }[];
+  users: { id: number; full_name: string; job_title: string | null; department_id: number; department_code: string | null }[];
+}
+
+export interface MePlan {
+  id: number;
+  parent_plan_id: number | null;
+  plan_level: MePlanLevel;
+  title: string;
+  description: string | null;
+  project_id: number | null;
+  /** null = organisation-wide plan. */
+  department_id: number | null;
+  period_start_date: string;
+  period_end_date: string;
+  fiscal_year: number | null;
+  status: MePlanStatus;
+  created_by: number | null;
+  created_at: string;
+  updated_at: string;
+  department_name: string | null;
+  department_code: string | null;
+  project_code: string | null;
+  project_name: string | null;
+  created_by_name: string | null;
+  parent_title: string | null;
+  parent_level: MePlanLevel | null;
+  child_count: number;
+  activity_count: number;
+  can_edit: boolean;
+  /** Present on GET /me/plans/:id. */
+  children?: MePlan[];
+  ancestors?: { id: number; title: string; plan_level: MePlanLevel }[];
+}
+
+export interface MePlanTreeNode extends MePlan {
+  children: MePlanTreeNode[];
+}
+
+export interface MePlanPayload {
+  parent_plan_id?: number | null;
+  plan_level: MePlanLevel;
+  title: string;
+  description?: string | null;
+  project_id?: number | null;
+  department_id?: number | null;
+  period_start_date: string;
+  period_end_date: string;
+  fiscal_year?: number | null;
+  status?: MePlanStatus;
+}
+
+export interface MeOutcome {
+  id: number;
+  plan_id: number;
+  code: string | null;
+  title: string;
+  description: string | null;
+  sort_order: number;
+  outputs?: MeOutput[];
+}
+
+export interface MeOutput {
+  id: number;
+  outcome_id: number;
+  code: string | null;
+  title: string;
+  description: string | null;
+  sort_order: number;
+  activities?: MeActivity[];
+}
+
+export interface MeFrameworkPayload {
+  code?: string | null;
+  title: string;
+  description?: string | null;
+  sort_order?: number | null;
+}
+
+export interface MeActivity {
+  id: number;
+  output_id: number;
+  activity_code: string;
+  title: string;
+  description: string | null;
+  responsible_user_id: number | null;
+  responsible_text: string | null;
+  department_id: number | null;
+  project_id: number | null;
+  budget_amount: number;
+  is_continuous: boolean;
+  /** First of the month, 'YYYY-MM-01'. */
+  start_month: string | null;
+  end_month: string | null;
+  status: MeActivityStatus;
+  sort_order: number;
+  output_code: string | null;
+  output_title: string;
+  outcome_id: number;
+  outcome_code: string | null;
+  outcome_title: string;
+  plan_id: number;
+  plan_title: string;
+  plan_level: MePlanLevel;
+  plan_status: MePlanStatus;
+  plan_department_id: number | null;
+  plan_period_start: string;
+  plan_period_end: string;
+  responsible_name: string | null;
+  responsible_department_code: string | null;
+  department_name: string | null;
+  department_code: string | null;
+  project_code: string | null;
+  project_name: string | null;
+  /** May edit the activity itself (plan editor). */
+  can_edit: boolean;
+  /** May schedule it and record implementation (editor or responsible person). */
+  can_record: boolean;
+  /** False for a cross-department implementer: they see this activity but not its plan. */
+  can_view_plan: boolean;
+  // Totals, present in the framework view.
+  schedule_count?: number;
+  to_confirm_count?: number;
+  allocated_total?: number;
+  target_total?: number;
+  spent_total?: number;
+  reached_total?: number;
+  implemented_count?: number;
+}
+
+export interface MeActivityPayload {
+  output_id?: number;
+  /** Left blank, the server assigns '<DEPT>-NNN'. */
+  activity_code?: string | null;
+  title: string;
+  description?: string | null;
+  responsible_user_id?: number | null;
+  responsible_text?: string | null;
+  department_id?: number | null;
+  project_id?: number | null;
+  budget_amount?: number;
+  is_continuous?: boolean;
+  /** 'YYYY-MM' or 'YYYY-MM-DD'. */
+  start_month?: string | null;
+  end_month?: string | null;
+  status?: MeActivityStatus;
+  sort_order?: number | null;
+}
+
+export interface MeFramework {
+  plan: MePlan;
+  outcomes: (MeOutcome & { outputs: (MeOutput & { activities: MeActivity[] })[] })[];
+}
+
+export interface MeSchedule {
+  id: number;
+  activity_id: number;
+  location: string | null;
+  scheduled_year: number | null;
+  /** null while the month is still to be confirmed. */
+  scheduled_month: number | null;
+  /** e.g. 'W1,W3'. */
+  week_flags: string | null;
+  planned_start_date: string | null;
+  planned_end_date: string | null;
+  participant_target: number;
+  allocated_budget: number;
+  schedule_status: MeScheduleStatus;
+  notes: string | null;
+  record_count?: number;
+}
+
+export interface MeSchedulePayload {
+  location?: string | null;
+  scheduled_year?: number | null;
+  scheduled_month?: number | null;
+  week_flags?: string | string[] | null;
+  planned_start_date?: string | null;
+  planned_end_date?: string | null;
+  participant_target?: number;
+  allocated_budget?: number;
+  schedule_status?: MeScheduleStatus;
+  notes?: string | null;
+}
+
+export interface MeIndicatorCategory {
+  id: number;
+  name: string;
+  category_group: MeCategoryGroup;
+  sort_order: number;
+  is_active: boolean | number;
+}
+
+/** A count for one category. A SUBSET of participants_reached, never summed into it. */
+export interface MeBreakdownEntry {
+  indicator_category_id: number;
+  count: number;
+}
+
+export interface MeImplementationRecord {
+  id: number;
+  activity_id: number;
+  schedule_id: number | null;
+  year: number;
+  month: number;
+  was_implemented: boolean;
+  /** Per-month progress cell for continuous activities. */
+  progress_status: MeProgressStatus | null;
+  implemented_date: string | null;
+  participants_reached: number;
+  narrative: string | null;
+  spent_amount: number;
+  recorded_by: number | null;
+  recorded_by_name: string | null;
+  recorded_at: string;
+  updated_at: string;
+  breakdown: MeBreakdownEntry[];
+}
+
+export interface MeImplementationPayload {
+  /** Update this record; otherwise upserts on (schedule, year, month). */
+  id?: number;
+  schedule_id?: number | null;
+  year?: number;
+  month?: number;
+  was_implemented?: boolean;
+  progress_status?: MeProgressStatus | null;
+  implemented_date?: string | null;
+  participants_reached?: number;
+  narrative?: string | null;
+  spent_amount?: number;
+  /** Replaces the record's breakdown. Omit to leave it unchanged. */
+  breakdown?: { indicator_category_id: number; count: number | null }[];
+}
+
+export interface MeImplementationBundle {
+  activity: MeActivity;
+  schedules: MeSchedule[];
+  categories: MeIndicatorCategory[];
+  records: MeImplementationRecord[];
+  record_id?: number;
+}
+
+// ---- Reports ---------------------------------------------------------------
+
+export interface MeReportPlanHeader {
+  id: number;
+  title: string;
+  plan_level: MePlanLevel;
+  status: MePlanStatus;
+  period_start_date: string;
+  period_end_date: string;
+  scope: MeReportScope;
+  plan_count: number;
+  activity_count: number;
+}
+
+export interface MeReportCategoryColumn {
+  id: number;
+  name: string;
+  category_group: MeCategoryGroup;
+  is_active: boolean;
+}
+
+export interface MeAggregate {
+  planned: number;
+  implemented: number;
+  implementation_percent: number | null;
+  target: number;
+  reached: number;
+  reach_percent: number | null;
+  allocated_in_period: number;
+  spent: number;
+  /** category id -> count (subsets of reached). */
+  categories: Record<number, number>;
+}
+
+export interface MeMonthlyOverviewRow extends MeAggregate {
+  /** 'YYYY-MM', null on the cumulative row. */
+  month: string | null;
+  label: string;
+}
+
+export interface MeMonthlyOverview {
+  plan: MeReportPlanHeader;
+  categories: MeReportCategoryColumn[];
+  rows: MeMonthlyOverviewRow[];
+  cumulative: MeMonthlyOverviewRow;
+  note: string;
+}
+
+export interface MeBudgetRegisterRow {
+  activity_id: number;
+  activity_code: string;
+  title: string;
+  status: MeActivityStatus;
+  is_continuous: boolean;
+  plan_id: number;
+  plan_title: string;
+  plan_level: MePlanLevel;
+  outcome_id: number;
+  outcome_code: string | null;
+  outcome_title: string;
+  output_id: number;
+  output_code: string | null;
+  output_title: string;
+  responsible: string | null;
+  department_code: string | null;
+  budget: number;
+  allocated: number;
+  unallocated: number;
+  spent: number;
+  /** budget - spent: positive = under budget, negative = overspent. */
+  variance: number;
+  utilisation_percent: number | null;
+  participant_target: number;
+  participants_reached: number;
+}
+
+export interface MeBudgetRegister {
+  plan: MeReportPlanHeader;
+  rows: MeBudgetRegisterRow[];
+  totals: { budget: number; allocated: number; unallocated: number; spent: number; variance: number; utilisation_percent: number | null };
+}
+
+export interface MeSchedulingRequiredRow {
+  activity_id: number;
+  activity_code: string;
+  title: string;
+  status: MeActivityStatus;
+  is_continuous: boolean;
+  plan_id: number;
+  plan_title: string;
+  output_code: string | null;
+  output_title: string;
+  responsible: string | null;
+  department_code: string | null;
+  budget: number;
+  reasons: string[];
+  to_confirm: { id: number; location: string | null; scheduled_year: number | null; scheduled_month: number | null; week_flags: string | null; notes: string | null }[];
+}
+
+export interface MeSchedulingRequired {
+  plan: MeReportPlanHeader;
+  rows: MeSchedulingRequiredRow[];
+}
+
+export interface MeRollupSummary {
+  activity_count: number;
+  status_counts: Record<MeActivityStatus, number>;
+  planned: number;
+  implemented: number;
+  implementation_percent: number | null;
+  target: number;
+  reached: number;
+  reach_percent: number | null;
+  budget: number;
+  allocated: number;
+  spent: number;
+  utilisation_percent: number | null;
+}
+
+export interface MeRollupNode {
+  id: number;
+  title: string;
+  plan_level: MePlanLevel;
+  status: MePlanStatus;
+  period_start_date: string;
+  period_end_date: string;
+  /** This plan's own activities only. */
+  own: MeRollupSummary;
+  /** This plan plus every plan beneath it. */
+  total: MeRollupSummary;
+  children: MeRollupNode[];
+}
+
+export interface MeRollup {
+  as_of: string | null;
+  tree: MeRollupNode;
+}
+
+// ---- M&E Home (GET /me/overview) --------------------------------------------
+
+export interface MeOverviewPlan {
+  id: number;
+  title: string;
+  plan_level: MePlanLevel;
+  status: MePlanStatus;
+  department_id: number | null;
+  department_code: string | null;
+  department_name: string | null;
+  /** Parent within this view (null = shown as a root). */
+  parent_plan_id: number | null;
+  period_start_date: string;
+  period_end_date: string;
+  own: MeRollupSummary;
+  total: MeRollupSummary;
+}
+
+export interface MeOverviewDepartment {
+  department_id: number | null;
+  department_code: string | null;
+  department_name: string;
+  plan_count: number;
+  summary: MeRollupSummary;
+}
+
+export interface MeAttentionItem {
+  activity_id: number;
+  activity_code: string;
+  title: string;
+  plan_id: number;
+  plan_title: string;
+  responsible: string | null;
+  department_code: string | null;
+  /** Present on overdue items: first unrecorded month, 'YYYY-MM'. */
+  month?: string;
+  /** Overdue items are grouped per activity: */
+  last_month?: string;
+  months?: string[];
+  /** Location-months with nothing recorded. */
+  missing?: number;
+  location_count?: number;
+  location?: string | null;
+  kind?: 'SCHEDULE' | 'CONTINUOUS';
+}
+
+export interface MeOverview {
+  /** Figures run to the end of this month ('YYYY-MM'). */
+  as_of: string;
+  current_month: string;
+  department_id: number | null;
+  kpis: MeRollupSummary;
+  analytics: MeOverviewAnalytics;
+  plan_count: number;
+  /** Super Admin, all departments: one row per department. Otherwise null. */
+  departments: MeOverviewDepartment[] | null;
+  plans: MeOverviewPlan[];
+  attention: {
+    /** Location-months with nothing recorded. */
+    overdue_count: number;
+    /** Activities those belong to (one list item each). */
+    overdue_activity_count: number;
+    overdue: MeAttentionItem[];
+    scheduling_count: number;
+    scheduling: MeAttentionItem[];
+  };
+}
+
+/** Chart series for the M&E Overview (derived on request). */
+export interface MeOverviewMonth {
+  month: string;
+  label: string;
+  /** After the current month: planned figures only. */
+  is_future: boolean;
+  planned: number;
+  implemented: number | null;
+  target: number;
+  reached: number | null;
+  allocated: number;
+  spent: number | null;
+  cumulative_allocated: number;
+  cumulative_spent: number | null;
+}
+
+export interface MeOverviewAnalytics {
+  monthly: MeOverviewMonth[];
+  /** Each category as a share of everyone reached; shares overlap. */
+  categories: { id: number; name: string; category_group: MeCategoryGroup; count: number; percent_of_reached: number | null }[];
+  reached_to_date: number;
+  projects: {
+    project_id: number | null; project_code: string | null; project_name: string;
+    activity_count: number; budget: number; allocated: number; spent: number; utilisation_percent: number | null;
+    planned: number; implemented: number; implementation_percent: number | null;
+  }[];
+}

@@ -49,7 +49,16 @@ const PERMISSIONS = {
   MANAGE_QUOTATIONS: 'manage_quotations',
   MANAGE_VENDORS: 'manage_vendors',
   COMMITTEE_REVIEW: 'committee_review',
-  PROC_FINANCE_APPROVE: 'proc_finance_approve'
+  PROC_FINANCE_APPROVE: 'proc_finance_approve',
+
+  // Monitoring & Evaluation. These are the coarse route-level gates; the
+  // department and ownership rules that narrow them live in the ME helpers
+  // further down (canAuthorMePlans, canEditMePlan, canRecordMeActivity).
+  VIEW_ME: 'view_me',
+  CREATE_ME_PLAN: 'create_me_plan',
+  EDIT_ME_PLAN: 'edit_me_plan',
+  RECORD_ME_IMPLEMENTATION: 'record_me_implementation',
+  MANAGE_ME_SETTINGS: 'manage_me_settings'
 };
 
 const ROLE_PERMISSIONS = {
@@ -78,7 +87,12 @@ const ROLE_PERMISSIONS = {
     PERMISSIONS.MANAGE_QUOTATIONS,
     PERMISSIONS.MANAGE_VENDORS,
     PERMISSIONS.COMMITTEE_REVIEW,
-    PERMISSIONS.PROC_FINANCE_APPROVE
+    PERMISSIONS.PROC_FINANCE_APPROVE,
+    PERMISSIONS.VIEW_ME,
+    PERMISSIONS.CREATE_ME_PLAN,
+    PERMISSIONS.EDIT_ME_PLAN,
+    PERMISSIONS.RECORD_ME_IMPLEMENTATION,
+    PERMISSIONS.MANAGE_ME_SETTINGS
   ],
   
   [ROLES.GENERAL_USER]: [
@@ -90,7 +104,9 @@ const ROLE_PERMISSIONS = {
     PERMISSIONS.VIEW_BUDGET_LINES,
     PERMISSIONS.VIEW_REPORTS,
     PERMISSIONS.CREATE_PURCHASE_REQUEST,
-    PERMISSIONS.VIEW_PURCHASE_REQUESTS
+    PERMISSIONS.VIEW_PURCHASE_REQUESTS,
+    PERMISSIONS.VIEW_ME,
+    PERMISSIONS.RECORD_ME_IMPLEMENTATION
   ],
   
   [ROLES.PROGRAM_LEAD]: [
@@ -103,7 +119,11 @@ const ROLE_PERMISSIONS = {
     PERMISSIONS.EXPORT_DATA,
     PERMISSIONS.CREATE_PURCHASE_REQUEST,
     PERMISSIONS.VIEW_PURCHASE_REQUESTS,
-    PERMISSIONS.APPROVE_PURCHASE_REQUEST
+    PERMISSIONS.APPROVE_PURCHASE_REQUEST,
+    PERMISSIONS.VIEW_ME,
+    PERMISSIONS.CREATE_ME_PLAN,
+    PERMISSIONS.EDIT_ME_PLAN,
+    PERMISSIONS.RECORD_ME_IMPLEMENTATION
   ],
   
   [ROLES.HEAD_OF_PROGRAMS]: [
@@ -122,7 +142,11 @@ const ROLE_PERMISSIONS = {
     PERMISSIONS.EXPORT_DATA,
     PERMISSIONS.CREATE_PURCHASE_REQUEST,
     PERMISSIONS.VIEW_PURCHASE_REQUESTS,
-    PERMISSIONS.APPROVE_PURCHASE_REQUEST
+    PERMISSIONS.APPROVE_PURCHASE_REQUEST,
+    PERMISSIONS.VIEW_ME,
+    PERMISSIONS.CREATE_ME_PLAN,
+    PERMISSIONS.EDIT_ME_PLAN,
+    PERMISSIONS.RECORD_ME_IMPLEMENTATION
   ],
   
   [ROLES.FINANCE_CLERK]: [
@@ -143,7 +167,9 @@ const ROLE_PERMISSIONS = {
     PERMISSIONS.CREATE_PURCHASE_REQUEST,
     PERMISSIONS.VIEW_PURCHASE_REQUESTS,
     PERMISSIONS.APPROVE_PURCHASE_REQUEST,
-    PERMISSIONS.PROC_FINANCE_APPROVE
+    PERMISSIONS.PROC_FINANCE_APPROVE,
+    PERMISSIONS.VIEW_ME,
+    PERMISSIONS.RECORD_ME_IMPLEMENTATION
   ],
 
   [ROLES.PROCUREMENT_OFFICER]: [
@@ -152,14 +178,18 @@ const ROLE_PERMISSIONS = {
     PERMISSIONS.MANAGE_VENDORS,
     PERMISSIONS.VIEW_REPORTS,
     PERMISSIONS.VIEW_BUDGET_LINES,
-    PERMISSIONS.EXPORT_DATA
+    PERMISSIONS.EXPORT_DATA,
+    PERMISSIONS.VIEW_ME,
+    PERMISSIONS.RECORD_ME_IMPLEMENTATION
   ],
 
   [ROLES.PROCUREMENT_COMMITTEE]: [
     PERMISSIONS.VIEW_PURCHASE_REQUESTS,
     PERMISSIONS.COMMITTEE_REVIEW,
     PERMISSIONS.VIEW_REPORTS,
-    PERMISSIONS.VIEW_BUDGET_LINES
+    PERMISSIONS.VIEW_BUDGET_LINES,
+    PERMISSIONS.VIEW_ME,
+    PERMISSIONS.RECORD_ME_IMPLEMENTATION
   ]
 };
 
@@ -405,6 +435,79 @@ const TIMESHEET_PENDING_STATUSES = [
   TIMESHEET_STATUS.UNDER_REVIEW,
 ];
 
+/**
+ * Monitoring & Evaluation access.
+ *
+ * Viewing is departmentalised (canViewMePlan below): the Super Admin sees every
+ * department, everyone else their own department plus organisation-wide
+ * plans. Writing is narrower still, and depends on department and ownership as
+ * well as role, so the PERMISSIONS above are only the route-level gate:
+ *
+ *   ADMIN                — everything, including M&E settings.
+ *   HSD / CPJS HOP+Lead  — "authors": create plans, and edit plans (and their
+ *                          results framework, schedules and actuals) owned by
+ *                          their own department or organisation-wide plans.
+ *   Responsible person   — whoever is named responsible_user_id on an activity,
+ *                          in ANY department and ANY role, may schedule that
+ *                          activity and record its implementation.
+ *
+ * A HOP/Lead of another department holds CREATE/EDIT_ME_PLAN at the role
+ * level but canAuthorMePlans() refuses them, so they act only as a
+ * responsible person.
+ */
+const ME_AUTHOR_DEPT_CODES = ['HSD', 'CPJS'];
+
+/**
+ * May see this plan (and its framework, schedules and reports).
+ *
+ * M&E is departmentalised: the Super Admin sees every department; everyone
+ * else sees their own department's plans plus organisation-wide ones
+ * (department_id NULL — the strategic plans every department feeds).
+ * An activity's responsible person in another department still sees THAT
+ * activity — see canViewMeActivity — but not the rest of the plan.
+ */
+const canViewMePlan = (user, plan) => {
+  if (!user || !plan) return false;
+  if (user.role === ROLES.ADMIN) return true;
+  return plan.department_id == null || Number(plan.department_id) === Number(user.department_id);
+};
+
+/** `activity` needs responsible_user_id and plan_department_id. */
+const canViewMeActivity = (user, activity) => {
+  if (!user || !activity) return false;
+  if (activity.responsible_user_id != null && Number(activity.responsible_user_id) === Number(user.id)) return true;
+  return canViewMePlan(user, { department_id: activity.plan_department_id });
+};
+
+/** May create plans at all (and is offered the authoring UI). */
+const canAuthorMePlans = (user) => {
+  if (!user) return false;
+  if (user.role === ROLES.ADMIN) return true;
+  return [ROLES.HEAD_OF_PROGRAMS, ROLES.PROGRAM_LEAD].includes(user.role) &&
+    ME_AUTHOR_DEPT_CODES.includes(user.department_code);
+};
+
+/** May change this plan, its framework and its schedules. `plan` needs department_id. */
+const canEditMePlan = (user, plan) => {
+  if (!user || !plan) return false;
+  if (user.role === ROLES.ADMIN) return true;
+  if (!canAuthorMePlans(user)) return false;
+  return plan.department_id == null || Number(plan.department_id) === Number(user.department_id);
+};
+
+/**
+ * May schedule and record implementation for this activity.
+ * `activity` needs responsible_user_id and the owning plan's department_id
+ * (as plan_department_id).
+ */
+const canRecordMeActivity = (user, activity) => {
+  if (!user || !activity) return false;
+  if (activity.responsible_user_id != null && Number(activity.responsible_user_id) === Number(user.id)) return true;
+  return canEditMePlan(user, { department_id: activity.plan_department_id });
+};
+
+const canManageMeSettings = (user) => Boolean(user) && user.role === ROLES.ADMIN;
+
 const hasPermission = (role, permission) => {
   const permissions = ROLE_PERMISSIONS[role];
   return permissions && permissions.includes(permission);
@@ -482,6 +585,13 @@ module.exports = {
   canManageLoe,
   canManageHolidays,
   requiresTimesheet,
+  ME_AUTHOR_DEPT_CODES,
+  canViewMePlan,
+  canViewMeActivity,
+  canAuthorMePlans,
+  canEditMePlan,
+  canRecordMeActivity,
+  canManageMeSettings,
   isValidTransition,
   getRequiredApprovalRole,
   getNextApprovalStatus

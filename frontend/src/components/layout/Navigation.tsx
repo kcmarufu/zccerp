@@ -304,6 +304,40 @@ const Navigation: React.FC<{ children: React.ReactNode }> = ({ children }) => {
       ]
     },
     {
+      // Departmentalised: the Super Admin sees every department, others their own;
+      // who may change what is decided by the API per plan and activity.
+      id: 'me',
+      label: 'Monitoring & Evaluation',
+      icon: <MEIcon />,
+      permission: 'view_me',
+      items: [
+        {
+          path: '/me/dashboard',
+          label: 'Overview',
+          icon: <DashboardIcon />,
+          permission: 'view_me'
+        },
+        {
+          path: '/me/plans',
+          label: 'Plans & Results',
+          icon: <IndicatorsIcon />,
+          permission: 'view_me'
+        },
+        {
+          path: '/me/my-activities',
+          label: 'My Activities',
+          icon: <MEIcon />,
+          permission: 'view_me'
+        },
+        {
+          path: '/me/settings',
+          label: 'M&E Settings',
+          icon: <SettingsIcon />,
+          permission: 'manage_me_settings'
+        }
+      ]
+    },
+    {
       // Visibility is driven by HR access level, not role alone: the HOP/Lead of
       // Admin & HR is the HR Office and sees everything, while the HOP/Lead of
       // CPJS, FOS or HSD sees only Dashboard, Leave and Leave Analytics for
@@ -538,24 +572,6 @@ const Navigation: React.FC<{ children: React.ReactNode }> = ({ children }) => {
       ]
     },
     {
-      id: 'me',
-      label: 'Monitoring & Evaluation',
-      icon: <MEIcon />,
-      comingSoon: true,
-      items: [
-        {
-          path: '/me',
-          label: 'M&E Dashboard',
-          icon: <MEIcon />
-        },
-        {
-          path: '/me/indicators',
-          label: 'Indicators & KPIs',
-          icon: <IndicatorsIcon />
-        }
-      ]
-    },
-    {
       id: 'admin',
       label: 'Administration',
       icon: <AdminIcon />,
@@ -602,7 +618,8 @@ const Navigation: React.FC<{ children: React.ReactNode }> = ({ children }) => {
       // Procurement Committee members only have access to the Procurement module
       if (hasRole('PROCUREMENT_COMMITTEE') && section.id !== 'procurement') return false;
       // Procurement Officers only have access to the Procurement module
-      if (hasRole('PROCUREMENT_OFFICER') && !hasRole('ADMIN', 'FINANCE_CLERK', 'HEAD_OF_PROGRAMS', 'PROGRAM_LEAD') && section.id !== 'procurement') return false;
+      // (M&E is the exception: any member of staff may be named responsible for an activity.)
+      if (hasRole('PROCUREMENT_OFFICER') && !hasRole('ADMIN', 'FINANCE_CLERK', 'HEAD_OF_PROGRAMS', 'PROGRAM_LEAD') && section.id !== 'procurement' && section.id !== 'me') return false;
       if (section.roles && !hasRole(...section.roles)) return false;
       if (section.permission && !hasPermission(section.permission)) return false;
       return true;
@@ -659,6 +676,8 @@ const Navigation: React.FC<{ children: React.ReactNode }> = ({ children }) => {
     if (path === '/finance/requests' && location.pathname === '/finance/requests') return true;
     if (path === '/finance/requests/create' && location.pathname === '/finance/requests/create') return true;
     if (path === '/finance/requests' && location.pathname.startsWith('/finance/requests/') && !location.pathname.includes('/create')) return false;
+    // An M&E plan's detail page belongs to "Plans & Results".
+    if (path === '/me/plans' && location.pathname.startsWith('/me/plans/')) return true;
     return location.pathname === path;
   };
 
@@ -699,6 +718,9 @@ const Navigation: React.FC<{ children: React.ReactNode }> = ({ children }) => {
       'documents': 'Documents',
       'me': 'Monitoring & Evaluation',
       'indicators': 'Indicators',
+      'plans': 'Plans',
+      'activities': 'Activities',
+      'my-activities': 'My Activities',
       'admin': 'Administration',
       'overview': 'Overall Admin',
       'users': 'User Management',
