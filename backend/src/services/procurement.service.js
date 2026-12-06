@@ -1015,7 +1015,7 @@ class ProcurementService {
         if (!rejectedFrom) {
           const [rejectionLogs] = await conn.execute(
             `SELECT previous_status FROM proc_approval_logs
-             WHERE request_id = ? AND action IN ('REJECTED', 'HIGH_VALUE_REJECTED')
+             WHERE request_id = ? AND action IN ('REJECTED', 'HIGH_VALUE_REJECTED', 'AUTO_REJECTED')
              ORDER BY created_at DESC, id DESC LIMIT 1`,
             [requestId]
           );

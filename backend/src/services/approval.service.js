@@ -101,9 +101,15 @@ class ApprovalService {
         // Reconciliation rejections also log action='REJECTED', but they send the
         // request back to DISPATCHED to be reconciled again — they are not approval
         // -pipeline rejections and must not decide where an approval resumes.
+        //
+        // AUTO_REJECTED counts too: the system rejects an approved float whose
+        // reservation ran out before dispatch (previous_status APPROVED). Finance
+        // had already approved it, so it goes back to Finance, not to the first
+        // desk. Before 2026-12-06 this query saw only 'REJECTED', so such a
+        // float restarted the whole pipeline.
         const [rejectionLogs] = await connection.execute(
           `SELECT previous_status FROM approval_logs
-           WHERE request_id = ? AND action = 'REJECTED'
+           WHERE request_id = ? AND action IN ('REJECTED', 'AUTO_REJECTED')
              AND previous_status NOT IN (?, ?)
            ORDER BY created_at DESC, id DESC LIMIT 1`,
           [requestId, REQUEST_STATUS.RECON_PENDING_LEAD, REQUEST_STATUS.RECON_PENDING_FINANCE]

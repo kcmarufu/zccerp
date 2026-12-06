@@ -21,7 +21,7 @@ import {
   Dialog, DialogTitle, DialogContent, DialogActions, Grid, TextField,
   CircularProgress, Alert, Tabs, Tab, Tooltip, Badge, Divider, Card,
   CardContent, LinearProgress, Select, FormControl, InputLabel, Menu,
-  InputAdornment,
+  InputAdornment, ToggleButton, ToggleButtonGroup,
   alpha, useTheme
 } from '@mui/material';
 import {
@@ -99,8 +99,14 @@ const statusMeta = (s: LeaveStatus): StatusMeta =>
   STATUS_META[s] || { label: String(s).replace(/_/g, ' '), color: 'default' };
 
 /** Who has to approve a request raised by someone in this role. */
-const approverFor = (role?: string) => {
-  if (role === 'HEAD_OF_PROGRAMS') return 'a Super Admin';
+// Staff whose leave the General Secretary approves instead of their own
+// department. Mirrors GS_APPROVED_LEAVE_USER_IDS in the backend's
+// leaveApproval.service.js (124 Kudzai Gwamanda).
+const GS_APPROVED_LEAVE_USER_IDS = [124];
+
+const approverFor = (role?: string, userId?: number | null) => {
+  if (role === 'HEAD_OF_PROGRAMS') return 'the General Secretary';
+  if (userId && GS_APPROVED_LEAVE_USER_IDS.includes(Number(userId))) return 'the General Secretary';
   if (role === 'ADMIN')            return 'another Super Admin';
   if (role === 'PROGRAM_LEAD')     return 'your Head of Department';
   return 'your Department Lead or Head of Department';
@@ -547,7 +553,7 @@ const DetailDialog: React.FC<{
   };
 
   const decisionRows: [string, React.ReactNode][][] = request.status === 'PENDING'
-    ? [[['Status', meta.label], ['Approver', approverFor(request.requester_role)
+    ? [[['Status', meta.label], ['Approver', approverFor(request.requester_role, request.employee_user_id)
           .replace(/^your /, '').replace(/^./, (c) => c.toUpperCase())]]]
     : [
         [['Status', meta.label], ['Decided by', request.approved_by_name || '—']],
@@ -642,6 +648,9 @@ const LeaveManagementPage: React.FC = () => {
   const TAB_ALL      = 2;
 
   const [tab, setTab]                   = useState(TAB_MY);
+  // The HR Office's approval queue has two views: what the routing table sends
+  // to them ('department') and every leave request they may approve ('all').
+  const [approvalScope, setApprovalScope] = useState<'department' | 'all'>('department');
   const [requests, setRequests]         = useState<HRLeaveRequest[]>([]);
   const [leaveTypes, setLeaveTypes]     = useState<HRLeaveType[]>([]);
   const [balances, setBalances]         = useState<HRLeaveBalance[]>([]);
@@ -736,8 +745,9 @@ const LeaveManagementPage: React.FC = () => {
       if (tab === TAB_MY) {
         filters.scope = 'mine';
       } else if (tab === TAB_APPROVAL) {
-        // One routing table for everyone: nobody approves outside it.
-        filters.scope = 'pending-mine';
+        // Everyone sees what the routing table sends them; the HR Office may
+        // switch to every pending request in the organisation.
+        filters.scope = (isHrOffice && approvalScope === 'all') ? 'pending-all' : 'pending-mine';
         // The queue is pending-only by definition; a status filter would fight it.
         delete filters.status;
       }
@@ -769,7 +779,7 @@ const LeaveManagementPage: React.FC = () => {
       setLoading(false);
     }
   }, [page, rowsPerPage, statusFilter, yearFilter, tab, isApprover,
-      typeFilter, searchTerm, fromDate, toDate,
+      isHrOffice, approvalScope, typeFilter, searchTerm, fromDate, toDate,
       deptFilter, roleFilter]);
 
   useEffect(() => { loadData(); }, [loadData]);
@@ -978,15 +988,15 @@ const LeaveManagementPage: React.FC = () => {
           <Typography variant="body2" color="text.secondary" mt={0.5}>
             {isHrOffice
               ? (user?.role === 'ADMIN'
-                  ? 'Leave across all departments. You approve the Heads of Department’s leave; staff and Leads are approved within their own department.'
+                  ? 'Leave across all departments. Your own queue holds the leave of the Heads of Department and Kudzai Gwamanda, and you may approve any leave request in the system.'
                   : (user?.role === 'PROGRAM_LEAD'
-                      ? 'HR Office. Leave across all departments; you approve your own department’s staff leave, and your own leave goes to your Head of Department.'
-                      : 'HR Office. Leave across all departments; you approve your own department’s staff and Leads, and your own leave goes to a Super Admin.'))
+                      ? 'HR Office. You approve your own department’s staff leave and may approve any leave request in the system. Your own leave goes to your Head of Department.'
+                      : 'HR Office. You approve your own department’s staff and Leads, and may approve any leave request in the system. Your own leave goes to the General Secretary.'))
               : isDeptHead
               ? (user?.role === 'PROGRAM_LEAD'
                   ? 'Department Lead. You approve your department’s staff leave; your own leave goes to your Head of Department.'
-                  : 'Head of Department. You approve your department’s leave; your own leave goes to a Super Admin.')
-              : `Your leave requests are approved by ${approverFor(user?.role)}.`}
+                  : 'Head of Department. You approve your department’s leave; your own leave goes to the General Secretary.')
+              : `Your leave requests are approved by ${approverFor(user?.role, user?.id)}.`}
           </Typography>
         </Box>
         <Stack direction="row" spacing={1}>
@@ -1076,15 +1086,37 @@ const LeaveManagementPage: React.FC = () => {
       </Tabs>
 
       {/* ── Contextual banners ── */}
+      {tab === TAB_APPROVAL && isHrOffice && (
+        <ToggleButtonGroup
+          exclusive
+          size="small"
+          color="primary"
+          value={approvalScope}
+          onChange={(_, v) => { if (v) { setApprovalScope(v); setPage(0); } }}
+          sx={{ mb: 2 }}
+        >
+          <ToggleButton value="department" sx={{ textTransform: 'none', px: 2 }}>
+            {user?.role === 'ADMIN' ? 'My queue' : 'My department'}
+          </ToggleButton>
+          <ToggleButton value="all" sx={{ textTransform: 'none', px: 2 }}>
+            All leave requests
+          </ToggleButton>
+        </ToggleButtonGroup>
+      )}
       {tab === TAB_APPROVAL && (
         <Alert severity="info" icon={<InfoIcon />} sx={{ mb: 2 }}>
-          <strong>Your approval queue</strong> — only requests you are the designated
-          approver for appear here.{' '}
-          {user?.role === 'ADMIN'
-            ? 'As Super Admin you approve leave applied for by the Heads of Department (and by other Super Admins, or staff in a department with no Lead or Head).'
-            : user?.role === 'PROGRAM_LEAD'
-              ? 'You approve leave for staff in your department. Leave from Leads goes to your Head of Department, and your own leave goes to your Head of Department.'
-              : 'You approve leave for staff and Leads in your department. Your own leave goes to a Super Admin.'}
+          {isHrOffice && approvalScope === 'all'
+            ? <><strong>All leave requests</strong> — every pending leave request in the system, from all departments. As part of the HR Office you may approve any of them except your own.</>
+            : <>
+                <strong>Your approval queue</strong> — only requests you are the designated
+                approver for appear here.{' '}
+                {user?.role === 'ADMIN'
+                  ? 'This holds leave from the Heads of Department and Kudzai Gwamanda, and from other Super Admins or staff in a department with no Lead or Head. Choose “All leave requests” to approve anyone else’s.'
+                  : user?.role === 'PROGRAM_LEAD'
+                    ? 'You approve leave for staff in your department. Leave from Leads and your own leave go to your Head of Department.'
+                    : 'You approve leave for staff and Leads in your department. Your own leave goes to the General Secretary.'}
+                {isHrOffice && user?.role !== 'ADMIN' && ' Choose “All leave requests” to approve leave from any department.'}
+              </>}
         </Alert>
       )}
       {tab === TAB_ALL && (
