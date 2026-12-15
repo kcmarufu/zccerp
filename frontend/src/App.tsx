@@ -62,6 +62,8 @@ const EmployeeDirectoryPage = React.lazy(() => import('./pages/hr/EmployeeDirect
 const LeaveManagementPage = React.lazy(() => import('./pages/hr/LeaveManagementPage'));
 const LeaveAnalyticsPage = React.lazy(() => import('./pages/hr/LeaveAnalyticsPage'));
 const PerformanceReviewPage = React.lazy(() => import('./pages/hr/PerformanceReviewPage'));
+const AppraisalsPage = React.lazy(() => import('./pages/hr/AppraisalsPage'));
+const AppraisalFormPage = React.lazy(() => import('./pages/hr/AppraisalFormPage'));
 const TrainingRecordsPage = React.lazy(() => import('./pages/hr/TrainingRecordsPage'));
 const PayrollPage = React.lazy(() => import('./pages/hr/PayrollPage'));
 const DisciplinaryRecordsPage = React.lazy(() => import('./pages/hr/DisciplinaryRecordsPage'));
@@ -243,8 +245,12 @@ const App: React.FC = () => {
                           link working rather than leaving a dead path behind. */}
                       <Route path="/hr/timesheets" element={<Navigate to="/timesheets" replace />} />
 
+                      {/* Performance appraisals: every member of staff appraises themselves on
+                          the ZCC template; the API scopes who sees and acts on each one. */}
+                      <Route path="/hr/performance" element={<Suspense fallback={<div>Loading...</div>}><AppraisalsPage /></Suspense>} />
+                      <Route path="/hr/performance/:id" element={<Suspense fallback={<div>Loading...</div>}><AppraisalFormPage /></Suspense>} />
+
                       {/* Not built out yet — shown as Coming Soon rather than half-working. */}
-                      <Route path="/hr/performance" element={<ComingSoonPage module="Performance Reviews" />} />
                       <Route path="/hr/training" element={<ComingSoonPage module="Training & Development" />} />
                       <Route path="/hr/disciplinary" element={<ComingSoonPage module="Disciplinary Records" />} />
                       <Route path="/hr/*" element={<Navigate to="/hr/dashboard" replace />} />

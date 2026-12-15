@@ -57,7 +57,12 @@ const ROLE_PERMISSIONS: Record<UserRole, string[]> = {
     'create_me_plan',
     'edit_me_plan',
     'record_me_implementation',
-    'manage_me_settings'
+    'manage_me_settings',
+    // Performance appraisals (HR Office / routing narrowing: appraisal.service)
+    'create_appraisal',
+    'review_appraisal',
+    'file_appraisal',
+    'view_all_appraisals'
   ],
   GENERAL_USER: [
     'create_request',
@@ -72,7 +77,9 @@ const ROLE_PERMISSIONS: Record<UserRole, string[]> = {
     'view_purchase_requests',
     // M&E (department/ownership narrowing: utils/meAccess.ts)
     'view_me',
-    'record_me_implementation'
+    'record_me_implementation',
+    // Performance appraisals (HR Office / routing narrowing: appraisal.service)
+    'create_appraisal'
   ],
   PROGRAM_LEAD: [
     'create_request',
@@ -96,7 +103,12 @@ const ROLE_PERMISSIONS: Record<UserRole, string[]> = {
     'view_me',
     'create_me_plan',
     'edit_me_plan',
-    'record_me_implementation'
+    'record_me_implementation',
+    // Performance appraisals (HR Office / routing narrowing: appraisal.service)
+    'create_appraisal',
+    'review_appraisal',
+    'file_appraisal',
+    'view_all_appraisals'
   ],
   HEAD_OF_PROGRAMS: [
     // Heads of Department raise their own floats and purchase requests; those
@@ -122,7 +134,12 @@ const ROLE_PERMISSIONS: Record<UserRole, string[]> = {
     'view_me',
     'create_me_plan',
     'edit_me_plan',
-    'record_me_implementation'
+    'record_me_implementation',
+    // Performance appraisals (HR Office / routing narrowing: appraisal.service)
+    'create_appraisal',
+    'review_appraisal',
+    'file_appraisal',
+    'view_all_appraisals'
   ],
   FINANCE_CLERK: [
     'view_all_requests',
@@ -140,7 +157,9 @@ const ROLE_PERMISSIONS: Record<UserRole, string[]> = {
     'proc_finance_approve',
     // M&E (department/ownership narrowing: utils/meAccess.ts)
     'view_me',
-    'record_me_implementation'
+    'record_me_implementation',
+    // Performance appraisals (HR Office / routing narrowing: appraisal.service)
+    'create_appraisal'
   ],
   PROCUREMENT_OFFICER: [
     'view_purchase_requests',
@@ -151,7 +170,9 @@ const ROLE_PERMISSIONS: Record<UserRole, string[]> = {
     'export_data',
     // M&E (department/ownership narrowing: utils/meAccess.ts)
     'view_me',
-    'record_me_implementation'
+    'record_me_implementation',
+    // Performance appraisals (HR Office / routing narrowing: appraisal.service)
+    'create_appraisal'
   ],
   PROCUREMENT_COMMITTEE: [
     'view_purchase_requests',
@@ -160,7 +181,9 @@ const ROLE_PERMISSIONS: Record<UserRole, string[]> = {
     'view_budget_lines',
     // M&E (department/ownership narrowing: utils/meAccess.ts)
     'view_me',
-    'record_me_implementation'
+    'record_me_implementation',
+    // Performance appraisals (HR Office / routing narrowing: appraisal.service)
+    'create_appraisal'
   ]
 };
 

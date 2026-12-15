@@ -26,6 +26,7 @@ const timesheetController = require('../controllers/timesheet.controller');
 const timesheetExportController = require('../controllers/timesheetExport.controller');
 const insightsController = require('../controllers/insights.controller');
 const meController = require('../controllers/me.controller');
+const appraisalController = require('../controllers/appraisal.controller');
 const notificationService = require('../services/notification.service');
 
 // Middleware
@@ -535,6 +536,56 @@ router.put('/timesheets/:id', authenticateToken, timesheetController.saveTimeshe
 router.post('/timesheets/:id/submit', authenticateToken, timesheetController.submitTimesheet.bind(timesheetController));
 router.post('/timesheets/:id/action', authenticateToken, timesheetController.actOnTimesheet.bind(timesheetController));
 router.post('/timesheets/:id/reopen', authenticateToken, timesheetController.reopenTimesheet.bind(timesheetController));
+
+// ============================================================================
+// HR — PERFORMANCE APPRAISALS
+// ============================================================================
+// Staff appraise themselves on the ZCC template; their department's HOD/Lead
+// (a Lead: their HOD; a HOD or GS-routed staff: the General Secretary) reviews;
+// the HR Office files. These permissions are the route-level gate only —
+// appraisal.service re-checks ownership, routing and the HR Office per row.
+// :id matches digits only, so a literal segment (/context, /template) can never
+// be read as an appraisal id, whatever the declaration order.
+
+const APPRAISAL_CREATE = requirePermission(PERMISSIONS.CREATE_APPRAISAL);
+const APPRAISAL_REVIEW = requirePermission(PERMISSIONS.REVIEW_APPRAISAL);
+const APPRAISAL_FILE = requirePermission(PERMISSIONS.FILE_APPRAISAL);
+
+// May I start one, and for which period (6-month / annual)? Zero-accrual accounts may not.
+router.get('/hr/appraisals/context', authenticateToken, APPRAISAL_CREATE, appraisalController.getContext);
+router.get('/hr/appraisals/template', authenticateToken, APPRAISAL_CREATE, appraisalController.getTemplate);
+// My saved signature image (PNG/JPEG, 1 MB), offered when signing. Held in
+// memory and checked by its bytes in the service, then written to uploads/signatures.
+const signatureMulter = require('multer')({ storage: require('multer').memoryStorage(), limits: { fileSize: 1024 * 1024 } }).single('file');
+const signatureUpload = (req, res, next) => signatureMulter(req, res, (err) => {
+  if (!err) return next();
+  const error = err.code === 'LIMIT_FILE_SIZE' ? 'The signature image must be 1 MB or smaller' : err.message;
+  return res.status(400).json({ success: false, error });
+});
+router.get('/hr/appraisals/my-signature', authenticateToken, APPRAISAL_CREATE, appraisalController.getMySignature);
+router.post('/hr/appraisals/my-signature', authenticateToken, APPRAISAL_CREATE, signatureUpload, appraisalController.saveMySignature);
+router.delete('/hr/appraisals/my-signature', authenticateToken, APPRAISAL_CREATE, appraisalController.deleteMySignature);
+// ?view=mine (default) | queue | reviewed | filing | all — the service scopes each.
+router.get('/hr/appraisals', authenticateToken, APPRAISAL_CREATE, appraisalController.list);
+router.post('/hr/appraisals', authenticateToken, APPRAISAL_CREATE, appraisalController.create);
+router.get('/hr/appraisals/:id(\\d+)', authenticateToken, APPRAISAL_CREATE, appraisalController.get);
+router.get('/hr/appraisals/:id(\\d+)/audit', authenticateToken, APPRAISAL_CREATE, appraisalController.getAudit);
+// The appraisee (DRAFT / RETURNED)
+router.put('/hr/appraisals/:id(\\d+)', authenticateToken, APPRAISAL_CREATE, appraisalController.update);
+router.delete('/hr/appraisals/:id(\\d+)', authenticateToken, APPRAISAL_CREATE, appraisalController.remove);
+router.post('/hr/appraisals/:id(\\d+)/submit', authenticateToken, APPRAISAL_CREATE, appraisalController.submit);
+// The reviewer (SUBMITTED / UNDER_REVIEW)
+router.put('/hr/appraisals/:id(\\d+)/review', authenticateToken, APPRAISAL_REVIEW, appraisalController.saveReview);
+router.post('/hr/appraisals/:id(\\d+)/approve', authenticateToken, APPRAISAL_REVIEW, appraisalController.approve);
+router.post('/hr/appraisals/:id(\\d+)/return', authenticateToken, APPRAISAL_REVIEW, appraisalController.returnToStaff);
+router.post('/hr/appraisals/:id(\\d+)/reject', authenticateToken, APPRAISAL_REVIEW, appraisalController.reject);
+// Exports, laid out like the template: anyone who may open the appraisal.
+router.get('/hr/appraisals/:id(\\d+)/pdf', authenticateToken, APPRAISAL_CREATE, appraisalController.downloadPdf);
+router.get('/hr/appraisals/:id(\\d+)/excel', authenticateToken, APPRAISAL_CREATE, appraisalController.downloadExcel);
+// Bulk export of the ticked appraisals (one PDF or one Excel workbook); each is access-checked.
+router.post('/hr/appraisals/export', authenticateToken, APPRAISAL_CREATE, appraisalController.exportMany);
+// The HR Office (APPROVED → FILED; stores the PDF)
+router.post('/hr/appraisals/:id(\\d+)/file', authenticateToken, APPRAISAL_FILE, appraisalController.file);
 
 // ============================================================================
 // MONITORING & EVALUATION (M&E)

@@ -30,6 +30,7 @@ import {
 import { HREmployee, EmploymentStatus, ContractType, HRDocument } from '../../types';
 import { useAuthStore } from '../../store/authStore';
 import { formatDate } from '../../utils/datetime';
+import JobTitleField from '../../components/common/JobTitleField';
 
 const STATUS_COLORS: Record<string, 'success' | 'warning' | 'error' | 'info' | 'default'> = {
   ACTIVE: 'success', ON_LEAVE: 'warning', SUSPENDED: 'error',
@@ -670,7 +671,9 @@ const EmployeeDirectoryPage: React.FC = () => {
               <Grid item xs={12} sx={{ mt: 2 }}><Typography variant="subtitle2" fontWeight="bold" color="primary">Employment Details</Typography><Divider /></Grid>
               <Grid item xs={12} md={4}>
                 <Controller name="job_title" control={control}
-                  render={({ field }) => <TextField {...field} label="Job Title" fullWidth size="small" />} />
+                  render={({ field }) => (
+                    <JobTitleField label="Job Title" value={field.value} onChange={field.onChange} onBlur={field.onBlur} />
+                  )} />
               </Grid>
               <Grid item xs={12} md={4}>
                 <Controller name="contract_type" control={control}

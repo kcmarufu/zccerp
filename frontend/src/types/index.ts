@@ -2350,3 +2350,239 @@ export interface MeOverviewAnalytics {
     planned: number; implemented: number; implementation_percent: number | null;
   }[];
 }
+
+// ============================================================================
+// HR — PERFORMANCE APPRAISALS
+// ============================================================================
+// Mirrors backend/src/services/appraisal.service.js. The ZCC Performance
+// Appraisal template: header, Section 1 objectives, Section 2 questions,
+// Section 3 competencies (1-5), Annual Training Plan, signatures.
+
+export type AppraisalStatus = 'DRAFT' | 'SUBMITTED' | 'UNDER_REVIEW' | 'RETURNED' | 'APPROVED' | 'REJECTED' | 'FILED';
+export type AppraisalStaffLevel = 'GENERAL' | 'OFFICER' | 'MANAGEMENT' | 'SENIOR_MANAGEMENT';
+/** GS = the General Secretary's desk (any Super Admin); HOD = the department's Head; DEPARTMENT = its HOD or Leads. */
+export type AppraisalReviewTrack = 'GS' | 'HOD' | 'DEPARTMENT';
+export type AppraisalListView = 'mine' | 'queue' | 'reviewed' | 'filing' | 'all';
+/** Appraisal period: every six months (mid-year) and every year. */
+export type AppraisalSchedule = 'MID_YEAR' | 'ANNUAL';
+
+/** GET /hr/appraisals/context — may I start one, and for which period? */
+export interface AppraisalContext {
+  can_start: boolean;
+  /** Why this account may not be appraised at all (e.g. a zero leave-accrual account). */
+  blocked_reason: string | null;
+  open_appraisal: { id: number; status: AppraisalStatus } | null;
+  schedules: { value: AppraisalSchedule; label: string }[];
+  default_schedule: AppraisalSchedule;
+  default_year: number;
+  /** Periods already used (a REJECTED one may be redone). */
+  taken: { review_schedule: AppraisalSchedule; review_year: number; status: AppraisalStatus }[];
+}
+
+export interface AppraisalRatingScaleItem {
+  value: number;
+  label: string;
+  description: string;
+}
+
+export interface AppraisalQuestionDef {
+  question_key: string;
+  label: string;
+  prompt: string;
+  /** Shown from this level up; null = everyone. */
+  min_staff_level: AppraisalStaffLevel | null;
+  sort_order: number;
+}
+
+export interface AppraisalCompetencyDef {
+  competency_key: string;
+  label: string;
+  description: string | null;
+  is_overall: boolean;
+  /** Rated only for approvers (HOD, Lead, Super Admin): Leadership. */
+  approvers_only: boolean;
+  sort_order: number;
+}
+
+/** GET /hr/appraisals/template */
+export interface AppraisalTemplate {
+  questions: AppraisalQuestionDef[];
+  competencies: AppraisalCompetencyDef[];
+  rating_scale: AppraisalRatingScaleItem[];
+  staff_levels: AppraisalStaffLevel[];
+}
+
+export interface AppraisalObjective {
+  id?: number;
+  row_no?: number;
+  objective: string | null;
+  indicator: string | null;
+  time_frame: string | null;
+  performance_status: string | null;
+  comments: string | null;
+  sort_order?: number;
+}
+
+export interface AppraisalQuestion {
+  id: number;
+  question_key: string;
+  label: string;
+  prompt: string;
+  min_staff_level: AppraisalStaffLevel | null;
+  staff_comment: string | null;
+  supervisor_comment: string | null;
+  sort_order: number;
+  /** False when hidden for this appraisal's staff level (still stored). */
+  applies: boolean;
+}
+
+export interface AppraisalCompetency {
+  id: number;
+  competency_key: string;
+  label: string;
+  description: string | null;
+  is_overall: boolean;
+  approvers_only: boolean;
+  /** False when not rated for this appraisee (Leadership for non-approvers). */
+  applies: boolean;
+  reviewee_rating: number | null;
+  reviewer_rating: number | null;
+  comment: string | null;
+  sort_order: number;
+}
+
+export interface AppraisalTrainingRow {
+  id?: number;
+  training_needed: string | null;
+  how_met: string | null;
+  timing: string | null;
+  benefit: string | null;
+  sort_order?: number;
+}
+
+export interface AppraisalSignature {
+  id: number;
+  role: 'STAFF' | 'APPRAISER';
+  signed_by: number | null;
+  signed_name: string;
+  signed_date: string;
+  /** The signature image (data URL) when the signer added theirs; null = typed name only. */
+  image: string | null;
+  created_at: string;
+}
+
+/** My saved signature image, offered when I sign an appraisal. */
+export interface MySignature {
+  has_signature: boolean;
+  image: string | null;
+  updated_at: string | null;
+}
+
+export interface AppraisalAuditEntry {
+  id: number;
+  action: string;
+  from_status: AppraisalStatus | null;
+  to_status: AppraisalStatus | null;
+  comment: string | null;
+  created_at: string;
+  actor_user_id: number | null;
+  actor_name: string | null;
+}
+
+export interface AppraisalPermissions {
+  is_owner: boolean;
+  can_edit: boolean;
+  can_submit: boolean;
+  can_delete: boolean;
+  can_review: boolean;
+  can_file: boolean;
+}
+
+/** A row in any appraisal list (header only). */
+export interface AppraisalSummary {
+  id: number;
+  employee_user_id: number;
+  employee_id: number | null;
+  employee_name: string;
+  employee_email?: string;
+  employee_role: string;
+  employee_number?: string | null;
+  department_id: number;
+  department_name: string;
+  department_code: string;
+  reviewer_user_id: number | null;
+  reviewer_name: string | null;
+  review_date: string | null;
+  length_in_post: string | null;
+  supervisor_name: string | null;
+  position: string | null;
+  /** MID_YEAR | ANNUAL, fixed when started. */
+  review_schedule: AppraisalSchedule | null;
+  review_schedule_label: string | null;
+  review_year: number | null;
+  /** Reporting period the appraisal covers (YYYY-MM-DD); defaults from the schedule. */
+  period_start: string | null;
+  period_end: string | null;
+  overall_deliverables: string | null;
+  staff_level: AppraisalStaffLevel;
+  status: AppraisalStatus;
+  overall_reviewee_rating: number | null;
+  overall_reviewer_rating: number | null;
+  overall_comment: string | null;
+  submitted_at: string | null;
+  reviewed_at: string | null;
+  filed_at: string | null;
+  filed_by: number | null;
+  filed_by_name: string | null;
+  filed_document_path: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** GET /hr/appraisals/:id — the whole form. */
+export interface Appraisal extends AppraisalSummary {
+  objectives: AppraisalObjective[];
+  questions: AppraisalQuestion[];
+  competencies: AppraisalCompetency[];
+  training_plan: AppraisalTrainingRow[];
+  signatures: AppraisalSignature[];
+  audit: AppraisalAuditEntry[];
+  review_track: AppraisalReviewTrack;
+  permissions: AppraisalPermissions;
+}
+
+/** PUT /hr/appraisals/:id — the appraisee's draft. Send only what changed. */
+export interface AppraisalOwnerPayload {
+  review_date?: string | null;
+  length_in_post?: string | null;
+  supervisor_name?: string | null;
+  position?: string | null;
+  period_start?: string | null;
+  period_end?: string | null;
+  overall_deliverables?: string | null;
+  staff_level?: AppraisalStaffLevel;
+  objectives?: AppraisalObjective[];
+  questions?: { question_key: string; staff_comment: string | null }[];
+  competencies?: { competency_key: string; reviewee_rating?: number | null; comment?: string | null }[];
+  training_plan?: AppraisalTrainingRow[];
+}
+
+/** POST /hr/appraisals — the period is chosen here and cannot change afterwards. */
+export interface AppraisalCreatePayload extends AppraisalOwnerPayload {
+  review_schedule: AppraisalSchedule;
+  review_year: number;
+}
+
+/** PUT /hr/appraisals/:id/review and the approve / return / reject bodies. */
+export interface AppraisalReviewPayload {
+  objectives?: { id: number; performance_status: string | null; comments: string | null }[];
+  questions?: { question_key: string; supervisor_comment: string | null }[];
+  competencies?: { competency_key: string; reviewer_rating?: number | null; comment?: string | null }[];
+  training_plan?: AppraisalTrainingRow[];
+  /** Required to return or reject. */
+  comment?: string;
+  /** Appraiser's signature name on approve (defaults to the reviewer's name). */
+  signed_name?: string;
+  /** Add my saved signature image when approving. */
+  use_signature?: boolean;
+}

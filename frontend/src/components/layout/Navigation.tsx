@@ -101,6 +101,8 @@ interface NavSubItem {
   badge?: number;
   /** If provided, item only shows when this returns true */
   condition?: () => boolean;
+  /** Listed, greyed out with a "Soon" chip, and not clickable: not built yet. */
+  comingSoon?: boolean;
 }
 
 interface NavSection {
@@ -304,6 +306,75 @@ const Navigation: React.FC<{ children: React.ReactNode }> = ({ children }) => {
       ]
     },
     {
+      // Visibility is driven by HR access level, not role alone: the HOP/Lead of
+      // Admin & HR is the HR Office and sees everything, while the HOP/Lead of
+      // CPJS, FOS or HSD sees only Dashboard, Leave and Leave Analytics for
+      // their own department. Everyone else sees Dashboard and Leave.
+      id: 'hr',
+      label: 'Human Resources',
+      icon: <HRIcon />,
+      items: [
+        {
+          path: '/hr/dashboard',
+          label: 'HR Dashboard',
+          icon: <DashboardIcon />
+        },
+        {
+          // Every role applies for leave here; approvers also get their queue.
+          path: '/hr/leave',
+          label: 'Leave Management',
+          icon: <FolderIcon />
+        },
+        {
+          // Every member of staff appraises themselves; reviewers and the HR
+          // Office reach their queues from the same page.
+          path: '/hr/performance',
+          label: 'Performance Appraisals',
+          icon: <AnalyticsIcon />,
+          permission: 'create_appraisal'
+        },
+        {
+          // Balance liability, high-balance watch list and accrual health.
+          path: '/hr/leave-analytics',
+          label: 'Leave Analytics',
+          icon: <AnalyticsIcon />,
+          condition: () => hasHrOversight(user)
+        },
+        {
+          path: '/hr/employees',
+          label: 'Employee Directory',
+          icon: <PersonIcon />,
+          condition: () => hasFullHrAccess(user)
+        },
+        {
+          path: '/hr/exit-clearance',
+          label: 'Exit Clearance',
+          icon: <FolderIcon />,
+          condition: () => hasFullHrAccess(user)
+        },
+        // Coming soon: listed for everyone, greyed out with a "Soon" chip and
+        // not clickable (their routes still resolve to a Coming Soon page).
+        {
+          path: '/hr/training',
+          label: 'Training & Development',
+          icon: <FolderIcon />,
+          comingSoon: true
+        },
+        {
+          path: '/hr/disciplinary',
+          label: 'Disciplinary Records',
+          icon: <FolderIcon />,
+          comingSoon: true
+        },
+        {
+          path: '/hr/payroll',
+          label: 'Payroll',
+          icon: <FolderIcon />,
+          comingSoon: true
+        }
+      ]
+    },
+    {
       // Departmentalised: the Super Admin sees every department, others their own;
       // who may change what is decided by the API per plan and activity.
       id: 'me',
@@ -334,73 +405,6 @@ const Navigation: React.FC<{ children: React.ReactNode }> = ({ children }) => {
           label: 'M&E Settings',
           icon: <SettingsIcon />,
           permission: 'manage_me_settings'
-        }
-      ]
-    },
-    {
-      // Visibility is driven by HR access level, not role alone: the HOP/Lead of
-      // Admin & HR is the HR Office and sees everything, while the HOP/Lead of
-      // CPJS, FOS or HSD sees only Dashboard, Leave and Leave Analytics for
-      // their own department. Everyone else sees Dashboard and Leave.
-      id: 'hr',
-      label: 'Human Resources',
-      icon: <HRIcon />,
-      items: [
-        {
-          path: '/hr/dashboard',
-          label: 'HR Dashboard',
-          icon: <DashboardIcon />
-        },
-        {
-          // Every role applies for leave here; approvers also get their queue.
-          path: '/hr/leave',
-          label: 'Leave Management',
-          icon: <FolderIcon />
-        },
-        {
-          // Balance liability, high-balance watch list and accrual health.
-          path: '/hr/leave-analytics',
-          label: 'Leave Analytics',
-          icon: <AnalyticsIcon />,
-          condition: () => hasHrOversight(user)
-        },
-        {
-          path: '/hr/employees',
-          label: 'Employee Directory',
-          icon: <PersonIcon />,
-          condition: () => hasFullHrAccess(user)
-        },
-        {
-          path: '/hr/exit-clearance',
-          label: 'Exit Clearance',
-          icon: <FolderIcon />,
-          condition: () => hasFullHrAccess(user)
-        },
-        {
-          path: '/hr/payroll',
-          label: 'Payroll',
-          icon: <FolderIcon />,
-          condition: () => hasFullHrAccess(user)
-        },
-        // Not built out yet — hidden from everyone but the HR Office, where they
-        // resolve to a Coming Soon page. Timesheets now has its own section.
-        {
-          path: '/hr/performance',
-          label: 'Performance Reviews',
-          icon: <AnalyticsIcon />,
-          condition: () => hasFullHrAccess(user)
-        },
-        {
-          path: '/hr/training',
-          label: 'Training & Development',
-          icon: <FolderIcon />,
-          condition: () => hasFullHrAccess(user)
-        },
-        {
-          path: '/hr/disciplinary',
-          label: 'Disciplinary Records',
-          icon: <FolderIcon />,
-          condition: () => hasFullHrAccess(user)
         }
       ]
     },
@@ -913,13 +917,15 @@ const Navigation: React.FC<{ children: React.ReactNode }> = ({ children }) => {
                     {section.items.map((item) => (
                       <ListItem key={item.path} disablePadding>
                         <ListItemButton
-                          selected={isPathActive(item.path)}
-                          onClick={() => handleNavClick(item.path)}
+                          selected={!item.comingSoon && isPathActive(item.path)}
+                          onClick={() => !item.comingSoon && handleNavClick(item.path)}
+                          disabled={item.comingSoon}
                           sx={{
                             pl: 5,
                             py: 0.5,
                             borderRadius: 1.5,
                             mx: 0.5,
+                            ...(item.comingSoon && { '&.Mui-disabled': { opacity: 0.6 } }),
                             '&.Mui-selected': {
                               backgroundColor: alpha(theme.palette.primary.main, 0.1),
                               color: theme.palette.primary.main,
@@ -940,6 +946,20 @@ const Navigation: React.FC<{ children: React.ReactNode }> = ({ children }) => {
                             primary={item.label} 
                             primaryTypographyProps={{ fontSize: '0.8rem' }}
                           />
+                          {item.comingSoon && (
+                            <Chip
+                              label="Soon"
+                              size="small"
+                              sx={{
+                                height: 18,
+                                fontSize: '0.6rem',
+                                bgcolor: 'warning.light',
+                                color: 'warning.dark',
+                                fontWeight: 600,
+                                '& .MuiChip-label': { px: 0.75 }
+                              }}
+                            />
+                          )}
                         </ListItemButton>
                       </ListItem>
                     ))}

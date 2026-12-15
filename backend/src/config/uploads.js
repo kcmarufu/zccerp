@@ -35,6 +35,8 @@ const SUBDIRS = {
   RECEIPT:        'receipts',
   LEAVE:          'leave',        // supporting documents on leave requests
   HR_DOCUMENT:    'hr-documents', // employee files: certificates, contracts, IDs
+  APPRAISAL:      'appraisals',   // filed performance appraisals (PDF)
+  SIGNATURE:      'signatures',   // staff signature images (saved + per-appraisal copies)
   temp:           'temp',
 };
 
