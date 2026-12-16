@@ -360,6 +360,86 @@ class ProcurementController {
     }
   }
 
+  // ===== PAYMENT FIGURES (Finance pays a different amount from the quotation) =====
+
+  async getPaymentLinesDraft(req, res) {
+    try {
+      const lines = await procurementService.getPaymentLinesDraft(req.params.id);
+      res.json({ success: true, data: lines });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  }
+
+  async adjustPayment(req, res) {
+    try {
+      const result = await procurementService.adjustPayment(req.params.id, req.user, {
+        lines: req.body.lines, reason: req.body.reason
+      });
+      res.json({
+        success: true, data: result,
+        message: result.overpaid_amount > 0
+          ? `Payment figures saved — $${Number(result.payable_amount).toFixed(2)} to pay, an overpayment of $${Number(result.overpaid_amount).toFixed(2)} on the quotation`
+          : `Payment figures saved — $${Number(result.payable_amount).toFixed(2)} to pay`
+      });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  }
+
+  async resetPaymentAdjustment(req, res) {
+    try {
+      const result = await procurementService.resetPaymentAdjustment(req.params.id, req.user);
+      res.json({ success: true, data: result, message: `Payment put back to the awarded amount ($${Number(result.payable_amount).toFixed(2)})` });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  }
+
+  // ===== SUPPLIER INVOICES =====
+
+  async getInvoices(req, res) {
+    try {
+      res.json({ success: true, data: await procurementService.getInvoices(req.params.id) });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  }
+
+  async uploadInvoice(req, res) {
+    try {
+      const result = await procurementService.addInvoice(req.params.id, req.user, req.body, req.file || null);
+      res.status(201).json({ success: true, data: result, message: 'Invoice uploaded' });
+    } catch (err) {
+      // A refused upload must not leave its file behind.
+      if (req.file && req.file.path) fs.unlink(req.file.path, () => {});
+      res.status(400).json({ success: false, error: err.message });
+    }
+  }
+
+  async downloadInvoice(req, res) {
+    try {
+      const row = await procurementService.getInvoiceFile(req.params.id, req.params.invoiceId);
+      if (!row) return res.status(404).json({ success: false, error: 'Invoice not found' });
+      const filePath = resolveStoredPath(row.file_path);
+      if (!filePath) return res.status(404).json({ success: false, error: 'Invoice file not found on server' });
+      res.download(filePath, row.file_name || 'invoice');
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  }
+
+  async deleteInvoice(req, res) {
+    try {
+      const { file_path: stored } = await procurementService.deleteInvoice(req.params.id, req.params.invoiceId, req.user);
+      const filePath = resolveStoredPath(stored);
+      if (filePath) fs.unlink(filePath, () => {});
+      res.json({ success: true, message: 'Invoice removed' });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  }
+
   // ===== PROOF OF PAYMENT =====
 
   async getProofOfPayments(req, res) {

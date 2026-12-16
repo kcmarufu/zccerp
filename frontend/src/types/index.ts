@@ -1346,6 +1346,57 @@ export interface ProcRequest {
   pop_pending?: boolean;
   pop_overdue?: boolean;
   pop_deadline_working_days?: number;
+  // ── What is actually paid (Finance may pay more or less than the quotation) ──
+  /** Finance's revised payment lines; empty when it is paid as awarded. */
+  payment_lines?: ProcPaymentLine[];
+  payment_adjusted?: boolean;
+  payment_adjusted_at?: string | null;
+  payment_adjusted_by_name?: string | null;
+  payment_adjustment_reason?: string | null;
+  /** What will be paid in total: the revised figures, or the award. */
+  amount_to_pay?: number | null;
+  /** How much more than the awarded quotation is being paid (0 when not more). */
+  overpaid_amount?: number;
+  /** How much more than the invoices' total is being paid (0 when not more, or no invoices). */
+  over_invoice_amount?: number;
+  invoices?: ProcInvoice[];
+  invoice_total?: number | null;
+  invoice_count?: number;
+}
+
+/** One line Finance pays for: an awarded item at its revised terms, or a charge of its own. */
+export interface ProcPaymentLine {
+  id?: number;
+  request_item_id: number | null;
+  quotation_id: number | null;
+  description: string;
+  quantity: number | string;
+  unit_of_measure?: string | null;
+  unit_price: number | string;
+  line_total?: number | string;
+  budget_line_id: number;
+  budget_code?: string;
+  vendor_name?: string | null;
+}
+
+/** A supplier invoice uploaded by Procurement or Finance. */
+export interface ProcInvoice {
+  id: number;
+  request_id: number;
+  quotation_id: number | null;
+  vendor_name: string | null;
+  invoice_number: string | null;
+  invoice_date: string | null;
+  amount: number | string | null;
+  currency: string;
+  notes: string | null;
+  file_name: string;
+  file_size: number | null;
+  uploaded_by: number;
+  uploaded_by_first_name: string;
+  uploaded_by_last_name: string;
+  uploaded_by_role?: string;
+  created_at: string;
 }
 
 /**

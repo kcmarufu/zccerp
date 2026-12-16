@@ -406,7 +406,7 @@ class ProcurementService {
     // totals (_awardedItemParts), not requested quantity × quoted unit price —
     // a supplier may quote a different quantity, a lot price, or VAT.
     const budgetItems = useActuals
-      ? (await this._awardedItemParts(requestId, conn)).map((p) => ({
+      ? (await this._payableParts(requestId, conn)).map((p) => ({
           budgetLineId: p.budgetLineId, quantity: 1, unitPrice: p.cents / 100
         }))
       : this._toBudgetItems(rows, false);
@@ -493,6 +493,304 @@ class ProcurementService {
     }
     // rawCents: the share as quoted, before the supplier's other charges.
     return parts.map(({ weight, ...p }) => ({ ...p, rawCents: p.rawCents ?? 0 }));
+  }
+
+  // ============================================================
+  // PAYMENT FIGURES — what Finance actually pays, when it differs
+  // ============================================================
+  //
+  // Prices move between the quotation and the invoice, so Finance may revise
+  // what is paid: each item's quantity and unit price, and charges of their
+  // own (VAT, delivery, a price increase). Those revised lines
+  // (proc_payment_lines) then replace the award for everything that follows —
+  // the payable amount, the payment requisition's items and total, the budget
+  // reservation and the deductions. Paying more than the award is an
+  // overpayment and is shown as one. A request without payment lines is paid
+  // exactly as awarded.
+
+  /** Finance's payment lines for a request, in order ([] when it is paid as awarded). */
+  async _paymentLines(requestId, conn = null) {
+    const run = conn ? (sql, p) => conn.execute(sql, p).then((r) => r[0]) : query;
+    try {
+      return await run(
+        `SELECT pl.*, bl.budget_code, bl.budget_name, q.vendor_name
+           FROM proc_payment_lines pl
+           LEFT JOIN budget_lines bl ON bl.id = pl.budget_line_id
+           LEFT JOIN proc_quotations q ON q.id = pl.quotation_id
+          WHERE pl.request_id = ?
+          ORDER BY pl.sort_order, pl.id`,
+        [requestId]
+      );
+    } catch (err) {
+      if (err.code === 'ER_NO_SUCH_TABLE') return []; // migration not yet run
+      throw err;
+    }
+  }
+
+  /**
+   * What the request pays, per item, supplier and budget line: Finance's
+   * payment lines when it has revised them, otherwise the award. Same shape as
+   * _awardedItemParts, so the budget impact and reservation read either.
+   */
+  async _payableParts(requestId, conn = null) {
+    const lines = await this._paymentLines(requestId, conn);
+    if (!lines.length) return this._awardedItemParts(requestId, conn);
+    return lines.map((l) => ({
+      itemId: l.request_item_id,
+      budgetLineId: l.budget_line_id,
+      quotationId: l.quotation_id != null ? Number(l.quotation_id) : null,
+      cents: toCents(l.line_total),
+      rawCents: toCents(l.line_total)
+    }));
+  }
+
+  /**
+   * The lines Finance starts from when revising what is paid: the current
+   * payment lines, or the award laid out as lines (each item at its awarded
+   * quantity and price, and each supplier's other charges as a line of its own).
+   */
+  async getPaymentLinesDraft(requestId) {
+    const existing = await this._paymentLines(requestId);
+    if (existing.length) {
+      return existing.map((l) => ({
+        request_item_id: l.request_item_id, quotation_id: l.quotation_id, description: l.description,
+        quantity: Number(l.quantity), unit_of_measure: l.unit_of_measure, unit_price: Number(l.unit_price),
+        line_total: Number(l.line_total), budget_line_id: l.budget_line_id, vendor_name: l.vendor_name || null
+      }));
+    }
+    return this._awardAsLines(requestId);
+  }
+
+  /** The award laid out as payment lines (what is paid when Finance changes nothing). */
+  async _awardAsLines(requestId) {
+    const items = await query(
+      'SELECT * FROM proc_request_items WHERE request_id = ? AND is_available = 1 ORDER BY id', [requestId]
+    );
+    const byId = new Map(items.map((it) => [Number(it.id), it]));
+    const quots = await query('SELECT id, vendor_name FROM proc_quotations WHERE request_id = ?', [requestId]);
+    const vendorOf = new Map(quots.map((q) => [Number(q.id), q.vendor_name]));
+    const shares = await query(
+      'SELECT request_item_id, quotation_id, quantity, unit_price FROM proc_item_awards WHERE request_id = ?', [requestId]
+    );
+    const out = [];
+    const extras = new Map();
+    for (const p of await this._awardedItemParts(requestId)) {
+      const it = byId.get(Number(p.itemId));
+      if (!it) continue;
+      if (p.rawCents > 0) {
+        const share = shares.find((s) => Number(s.request_item_id) === Number(p.itemId) && Number(s.quotation_id) === p.quotationId);
+        let quantity = share ? Number(share.quantity) : Number(it.quantity || 1);
+        let unitPrice = share ? Number(share.unit_price)
+          : (it.actual_unit_price != null ? Number(it.actual_unit_price) : Number(it.estimated_unit_price || 0));
+        let unit = it.unit_of_measure || 'unit';
+        if (toCents(quantity * unitPrice) !== p.rawCents) { quantity = 1; unit = 'lot'; unitPrice = p.rawCents / 100; }
+        out.push({
+          request_item_id: Number(it.id), quotation_id: p.quotationId, description: it.item_description,
+          quantity, unit_of_measure: unit, unit_price: unitPrice, line_total: p.rawCents / 100,
+          budget_line_id: it.budget_line_id, vendor_name: vendorOf.get(p.quotationId) || null
+        });
+      }
+      const extra = p.cents - p.rawCents;
+      if (extra) {
+        const key = `${p.quotationId}|${it.budget_line_id}`;
+        extras.set(key, { quotationId: p.quotationId, budgetLineId: it.budget_line_id, cents: (extras.get(key)?.cents || 0) + extra });
+      }
+    }
+    for (const x of extras.values()) {
+      if (!x.cents) continue;
+      out.push({
+        request_item_id: null, quotation_id: x.quotationId,
+        description: `Other charges on ${vendorOf.get(x.quotationId) || 'the'} quotation (VAT, delivery etc.)`,
+        quantity: 1, unit_of_measure: 'lot', unit_price: x.cents / 100, line_total: x.cents / 100,
+        budget_line_id: x.budgetLineId, vendor_name: vendorOf.get(x.quotationId) || null
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Finance revises what is paid on a request it is approving or paying.
+   * `data.lines`: [{ request_item_id?, quotation_id?, description, quantity,
+   * unit_of_measure?, unit_price, budget_line_id }]; `data.reason` is required.
+   *
+   * The payment requisition's items and amount, the payable amount and the
+   * budget reservation are brought into line in the same transaction. The new
+   * total may not be below what has already been paid, and every budget line
+   * must still have the money — an increase is refused until it is topped up.
+   */
+  async adjustPayment(requestId, user, data = {}) {
+    if (!canActAsProcFinance(user)) {
+      throw new Error('Only Finance (the Finance Clerk or the Finance Lead / Head of Department) can change the payment figures');
+    }
+    const req = await this.getPurchaseRequestById(requestId);
+    if (!req) throw new Error('Request not found');
+    if (!isV2(req) || ![PROC_STATUS.PENDING_FINAL_FINANCE, PROC_STATUS.PENDING_PAYMENT].includes(req.status)) {
+      throw new Error('The payment figures can only be changed while the request is with Finance for approval or payment');
+    }
+    const reset = Boolean(data.reset);
+    const reason = reset ? 'Payment figures put back to the awarded quotation' : String(data.reason || '').trim();
+    if (!reason) throw new Error('Say why the amount paid differs from the quotation (e.g. the supplier\'s invoice price went up)');
+    if (reset && !(await this._paymentLines(requestId)).length) throw new Error('The payment figures have not been changed');
+
+    const items = await query('SELECT id, item_description, budget_line_id, unit_of_measure FROM proc_request_items WHERE request_id = ?', [requestId]);
+    const itemById = new Map(items.map((it) => [Number(it.id), it]));
+    const allowedLines = new Set(items.map((it) => Number(it.budget_line_id)).filter(Boolean));
+    const quots = await query('SELECT id FROM proc_quotations WHERE request_id = ?', [requestId]);
+    const quotIds = new Set(quots.map((q) => Number(q.id)));
+
+    const raw = reset ? await this._awardAsLines(requestId) : (Array.isArray(data.lines) ? data.lines : []);
+    if (!raw.length) throw new Error('Add at least one line to pay for');
+    if (raw.length > 200) throw new Error('Too many lines');
+    const lines = raw.map((l, i) => {
+      const n = i + 1;
+      const itemId = l.request_item_id != null && l.request_item_id !== '' ? Number(l.request_item_id) : null;
+      const item = itemId ? itemById.get(itemId) : null;
+      if (itemId && !item) throw new Error(`Line ${n}: that item is not on this request`);
+      const description = String(l.description || item?.item_description || '').trim().slice(0, 500);
+      if (!description) throw new Error(`Line ${n}: describe what is being paid for`);
+      const quantity = Number(l.quantity);
+      if (!Number.isFinite(quantity) || quantity <= 0) throw new Error(`Line ${n} ("${this._short(description, 40)}"): enter a quantity above 0`);
+      const unitPrice = Number(l.unit_price);
+      if (!Number.isFinite(unitPrice) || unitPrice < 0) throw new Error(`Line ${n} ("${this._short(description, 40)}"): enter a unit price of 0 or more`);
+      const budgetLineId = Number(l.budget_line_id || item?.budget_line_id);
+      if (!allowedLines.has(budgetLineId)) {
+        throw new Error(`Line ${n} ("${this._short(description, 40)}"): choose one of this request's budget lines`);
+      }
+      const quotationId = l.quotation_id != null && quotIds.has(Number(l.quotation_id)) ? Number(l.quotation_id) : null;
+      const qtyRounded = Math.round(quantity * 100) / 100;
+      const priceRounded = Math.round(unitPrice * 100) / 100;
+      return {
+        itemId, quotationId, description, quantity: qtyRounded,
+        unit: String(l.unit_of_measure || item?.unit_of_measure || 'unit').trim().slice(0, 50) || 'unit',
+        unitPrice: priceRounded, cents: Math.round(qtyRounded * priceRounded * 100), budgetLineId
+      };
+    });
+    const newCents = lines.reduce((s, l) => s + l.cents, 0);
+    if (newCents <= 0) throw new Error('The amount to pay must be more than $0.00');
+
+    const award = await this.isHighValueRequest(requestId);
+    const awardCents = toCents(award.amount);
+    const usd = (cents) => `$${(cents / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+    const result = await transaction(async (conn) => {
+      const [locked] = await conn.execute(
+        'SELECT status, payable_amount, float_request_id FROM proc_requests WHERE id = ? FOR UPDATE', [requestId]
+      );
+      const status = locked[0]?.status;
+      if (status !== req.status) throw new Error('This request has moved on — refresh and try again');
+      const [paidRows] = await conn.execute(
+        'SELECT COALESCE(SUM(amount), 0) AS paid FROM proc_payment_batches WHERE request_id = ? AND reversed_at IS NULL', [requestId]
+      );
+      const paidCents = toCents(paidRows[0].paid);
+      if (newCents < paidCents) {
+        throw new Error(`${usd(paidCents)} has already been paid; the amount to pay cannot be less than that`);
+      }
+      const beforeCents = status === PROC_STATUS.PENDING_PAYMENT && locked[0].payable_amount != null
+        ? toCents(locked[0].payable_amount)
+        : toCents((await this._payableParts(requestId, conn)).reduce((s, p) => s + p.cents, 0) / 100);
+
+      await conn.execute('DELETE FROM proc_payment_lines WHERE request_id = ?', [requestId]);
+      let order = 0;
+      for (const l of (reset ? [] : lines)) {
+        await conn.execute(
+          `INSERT INTO proc_payment_lines
+             (request_id, request_item_id, quotation_id, description, quantity, unit_of_measure, unit_price, line_total, budget_line_id, sort_order, created_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [requestId, l.itemId, l.quotationId, l.description, l.quantity, l.unit, l.unitPrice, l.cents / 100, l.budgetLineId, order++, user.id]
+        );
+      }
+      const stamp = reset ? [null, null, null] : [new Date(), user.id, reason.slice(0, 2000)];
+      await conn.execute(
+        `UPDATE proc_requests SET payment_adjusted_at = ?, payment_adjusted_by = ?, payment_adjustment_reason = ?,
+                ${status === PROC_STATUS.PENDING_PAYMENT ? 'payable_amount = ?,' : ''} updated_at = NOW() WHERE id = ?`,
+        status === PROC_STATUS.PENDING_PAYMENT ? [...stamp, newCents / 100, requestId] : [...stamp, requestId]
+      );
+
+      // Every budget line must still have the money for what is left to pay.
+      await this._assertFundsAvailable(conn, req, 'pay this amount');
+
+      // The payment requisition carries exactly these lines and this total.
+      if (locked[0].float_request_id) {
+        await this._writeFloatItems(conn, locked[0].float_request_id, req);
+        await conn.execute(
+          'UPDATE requests SET total_amount = ?, updated_at = NOW(3), version = version + 1 WHERE id = ?',
+          [newCents / 100, locked[0].float_request_id]
+        );
+      }
+
+      const overCents = newCents - awardCents;
+      const note = `${reset ? 'Payment figures put back to the award' : 'Payment figures revised by Finance'}: ${usd(beforeCents)} → ${usd(newCents)} `
+        + `(${lines.length} line${lines.length === 1 ? '' : 's'}). `
+        + (overCents > 0
+          ? `OVERPAYMENT: ${usd(overCents)} more than the awarded quotation (${usd(awardCents)}). `
+          : overCents < 0 ? `${usd(-overCents)} less than the awarded quotation (${usd(awardCents)}). ` : 'Same total as the awarded quotation. ')
+        + `Reason: ${reason}`;
+      await this._logEvent(conn, requestId, user, 'PAYMENT_ADJUSTED', status, status, note);
+      if (locked[0].float_request_id) {
+        await conn.execute(
+          `INSERT INTO approval_logs (request_id, approver_id, approver_role, action, previous_status, new_status, comments)
+           SELECT id, ?, ?, 'PAYMENT_ADJUSTED', status, status, ? FROM requests WHERE id = ?`,
+          [user.id, user.role, `${note} (through ${req.request_code})`, locked[0].float_request_id]
+        );
+      }
+
+      let completed = false;
+      if (status === PROC_STATUS.PENDING_PAYMENT) {
+        const impact = await this.getBudgetImpact(requestId, conn);
+        if (newCents === paidCents) {
+          // Lowered to exactly what has been paid: it is paid in full.
+          await reservations.syncPrReservation(conn, requestId, impact.map((l) => ({ ...l, still_needed: 0 })), user, {
+            expiresAt: null, closeAs: 'CONSUMED', reason: 'paid in full after the payment figures were revised'
+          });
+          await conn.execute(`UPDATE proc_requests SET status = 'COMPLETED', completed_at = NOW(), updated_at = NOW() WHERE id = ?`, [requestId]);
+          await this._logEvent(conn, requestId, user, 'PAID_IN_FULL', status, PROC_STATUS.COMPLETED,
+            'Paid in full — what has been paid now covers the revised amount.');
+          if (locked[0].float_request_id) {
+            await conn.execute(
+              `UPDATE requests SET status='RECONCILED', completed_at=NOW(3), updated_at=NOW(3), version=version+1 WHERE id=? AND status='APPROVED'`,
+              [locked[0].float_request_id]
+            );
+          }
+          completed = true;
+        } else {
+          // Keep the hold's deadline while nothing is paid; once paying, it has none.
+          const [held] = await conn.execute(
+            "SELECT MIN(expires_at) AS expires_at FROM budget_reservations WHERE source_type = 'PR' AND source_id = ? AND status = 'ACTIVE'",
+            [requestId]
+          );
+          await reservations.syncPrReservation(conn, requestId, impact, user, {
+            expiresAt: paidCents > 0 ? null : (held[0]?.expires_at || null)
+          });
+        }
+      }
+      await this._refreshFloatTrail(conn, req);
+      return {
+        payable_amount: newCents / 100,
+        awarded_amount: awardCents / 100,
+        overpaid_amount: Math.max(0, overCents) / 100,
+        outstanding_amount: Math.max(0, newCents - paidCents) / 100,
+        completed
+      };
+    });
+    return { success: true, ...result };
+  }
+
+  /** Finance puts the payment back to the awarded figures. */
+  async resetPaymentAdjustment(requestId, user) {
+    return this.adjustPayment(requestId, user, { reset: true });
+  }
+
+  /** Forget Finance's payment lines (the award is changing). Inside a transaction. */
+  async _clearPaymentLines(conn, requestId) {
+    try {
+      await conn.execute('DELETE FROM proc_payment_lines WHERE request_id = ?', [requestId]);
+      await conn.execute(
+        'UPDATE proc_requests SET payment_adjusted_at = NULL, payment_adjusted_by = NULL, payment_adjustment_reason = NULL WHERE id = ?',
+        [requestId]
+      );
+    } catch (err) {
+      if (err.code !== 'ER_NO_SUCH_TABLE' && err.code !== 'ER_BAD_FIELD_ERROR') throw err;
+    }
   }
 
   async createPurchaseRequest(data, user) {
@@ -670,7 +968,9 @@ class ProcurementService {
           WHERE q.request_id = pr.id AND q.is_selected = TRUE) AS selected_supplier_count,
         (SELECT CASE WHEN MIN(q.currency) = 'USD' AND SUM(${AWARDED_VALUE_SQL()}) >= ${HIGH_VALUE_THRESHOLD_USD} THEN 1 ELSE 0 END
            FROM proc_quotations q
-          WHERE q.request_id = pr.id AND q.is_selected = TRUE) AS is_high_value
+          WHERE q.request_id = pr.id AND q.is_selected = TRUE) AS is_high_value,
+        (SELECT SUM(pl.line_total) FROM proc_payment_lines pl WHERE pl.request_id = pr.id) AS payment_lines_total,
+        (SELECT COUNT(*) FROM proc_invoices pi WHERE pi.request_id = pr.id) AS invoice_count
       FROM proc_requests pr
       JOIN users u ON pr.requester_id = u.id
       LEFT JOIN departments d ON pr.department_id = d.id
@@ -681,7 +981,17 @@ class ProcurementService {
       LIMIT ${parseInt(filters.limit) || 50} OFFSET ${parseInt(filters.offset) || 0}
     `;
 
-    return query(sql, params);
+    const rows = await query(sql, params);
+    // Paying more than the award is an overpayment; the list flags it.
+    for (const r of rows) {
+      const toPay = r.payable_amount != null ? Number(r.payable_amount)
+        : (r.payment_lines_total != null ? Number(r.payment_lines_total) : null);
+      const quoted = r.selected_quotation_amount != null ? Number(r.selected_quotation_amount) : null;
+      r.amount_to_pay = toPay;
+      r.overpaid_amount = toPay != null && quoted != null && toCents(toPay) > toCents(quoted)
+        ? (toCents(toPay) - toCents(quoted)) / 100 : 0;
+    }
+    return rows;
   }
 
   async getPurchaseRequestById(requestId) {
@@ -801,6 +1111,30 @@ class ProcurementService {
       request.pop_pending = request.status === PROC_STATUS.PENDING_PAYMENT && nothingPaid && Boolean(request.pop_due_at);
       request.pop_overdue = request.pop_pending && new Date(request.pop_due_at) < new Date();
       request.pop_deadline_working_days = reservations.POP_DEADLINE_WORKING_DAYS;
+    }
+
+    // Supplier invoices, and what is being paid against the quotation and the
+    // invoices — paying more than either is an overpayment and is flagged.
+    request.invoices = await this.getInvoices(requestId);
+    request.invoice_total = request.invoices.length
+      ? Math.round(request.invoices.reduce((s, i) => s + Number(i.amount || 0), 0) * 100) / 100
+      : null;
+    if (isV2(request)) {
+      const lines = await this._paymentLines(requestId);
+      request.payment_lines = lines;
+      request.payment_adjusted = lines.length > 0;
+      if (lines.length && request.payment_adjusted_by) {
+        const [who] = await query('SELECT first_name, last_name FROM users WHERE id = ?', [request.payment_adjusted_by]);
+        request.payment_adjusted_by_name = who ? `${who.first_name} ${who.last_name}` : null;
+      }
+      const toPayCents = request.payable_amount != null
+        ? toCents(request.payable_amount)
+        : (await this._payableParts(requestId)).reduce((sum, p) => sum + p.cents, 0);
+      const quotedCents = request.selected_quotation_amount != null ? toCents(request.selected_quotation_amount) : null;
+      request.amount_to_pay = toPayCents / 100;
+      request.overpaid_amount = quotedCents != null && toPayCents > quotedCents ? (toPayCents - quotedCents) / 100 : 0;
+      request.over_invoice_amount = request.invoice_total != null && toPayCents > toCents(request.invoice_total)
+        ? (toPayCents - toCents(request.invoice_total)) / 100 : 0;
     }
 
     return { ...request, items, approvalTrail: logs, quotations, committeeVotes };
@@ -1485,6 +1819,7 @@ class ProcurementService {
     return transaction(async (conn) => {
       await conn.execute('DELETE FROM proc_committee_votes WHERE request_id = ?', [requestId]);
       await conn.execute('DELETE FROM proc_high_value_approvals WHERE request_id = ?', [requestId]);
+      await this._clearPaymentLines(conn, requestId);
       await conn.execute(
         `UPDATE proc_requests SET status='PENDING_PROCUREMENT', committee_reviewed_at=NULL, dept_confirmed_at=NULL,
            rejected_from_status=NULL, returned_to=NULL, updated_at=NOW() WHERE id=?`,
@@ -1867,6 +2202,101 @@ class ProcurementService {
   }
 
   // ============================================================
+  // SUPPLIER INVOICES — uploaded by Procurement or Finance
+  // ============================================================
+
+  /** Procurement (the officers) and Finance capture invoices; the Super Admin too. */
+  canManageInvoices(user) {
+    return [ROLES.PROCUREMENT_OFFICER, ROLES.ADMIN].includes(user.role) || canActAsProcFinance(user);
+  }
+
+  async getInvoices(requestId) {
+    try {
+      return await query(
+        `SELECT i.id, i.request_id, i.quotation_id, i.vendor_name, i.invoice_number, i.invoice_date, i.amount, i.currency,
+                i.notes, i.file_name, i.file_type, i.file_size, i.uploaded_by, i.created_at,
+                u.first_name AS uploaded_by_first_name, u.last_name AS uploaded_by_last_name, r.role_name AS uploaded_by_role
+           FROM proc_invoices i
+           JOIN users u ON u.id = i.uploaded_by
+           LEFT JOIN roles r ON r.id = u.role_id
+          WHERE i.request_id = ?
+          ORDER BY i.created_at ASC, i.id ASC`,
+        [requestId]
+      );
+    } catch (err) {
+      if (err.code === 'ER_NO_SUCH_TABLE') return []; // migration not yet run
+      throw err;
+    }
+  }
+
+  async addInvoice(requestId, user, data = {}, file = null) {
+    if (!this.canManageInvoices(user)) throw new Error('Only the Procurement team and Finance can upload invoices');
+    if (!file) throw new Error('Attach the invoice document');
+    const [req] = await query('SELECT id, status, request_code FROM proc_requests WHERE id = ?', [requestId]);
+    if (!req) throw new Error('Request not found');
+    if (['DRAFT', 'CANCELLED'].includes(req.status)) throw new Error('Invoices can only be added to a request that is under way');
+
+    const invoiceNumber = String(data.invoice_number || '').trim().slice(0, 100) || null;
+    const date = String(data.invoice_date || '').slice(0, 10);
+    if (date && (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(Date.parse(date)))) throw new Error('Invoice date is not a valid date');
+    let amount = null;
+    if (data.amount !== undefined && data.amount !== null && String(data.amount).trim() !== '') {
+      amount = Number(data.amount);
+      if (!Number.isFinite(amount) || amount < 0) throw new Error('Enter the invoice amount as a number');
+      amount = Math.round(amount * 100) / 100;
+    }
+    let quotationId = data.quotation_id ? Number(data.quotation_id) : null;
+    let vendorName = String(data.vendor_name || '').trim().slice(0, 255) || null;
+    if (quotationId) {
+      const [q] = await query('SELECT id, vendor_name FROM proc_quotations WHERE id = ? AND request_id = ?', [quotationId, requestId]);
+      if (!q) quotationId = null;
+      else if (!vendorName) vendorName = q.vendor_name;
+    }
+    const currency = this._normalizeCurrency(data.currency, 'USD');
+    const notes = String(data.notes || '').trim().slice(0, 500) || null;
+
+    const result = await query(
+      `INSERT INTO proc_invoices
+         (request_id, quotation_id, vendor_name, invoice_number, invoice_date, amount, currency, notes,
+          file_path, file_name, file_type, file_size, uploaded_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [requestId, quotationId, vendorName, invoiceNumber, date || null, amount, currency, notes,
+       file.path, file.originalname, file.mimetype || null, file.size || null, user.id]
+    );
+    await this._logEvent(
+      null, requestId, user, 'INVOICE_ADDED', req.status, req.status,
+      `Invoice${invoiceNumber ? ` ${invoiceNumber}` : ''}${vendorName ? ` from ${vendorName}` : ''} uploaded`
+      + `${amount != null ? ` (${currency} ${amount.toFixed(2)})` : ''}: "${file.originalname}"`
+    );
+    return { id: result.insertId };
+  }
+
+  async getInvoiceFile(requestId, invoiceId) {
+    try {
+      const [row] = await query('SELECT file_path, file_name FROM proc_invoices WHERE id = ? AND request_id = ?', [invoiceId, requestId]);
+      return row || null;
+    } catch (err) {
+      if (err.code === 'ER_NO_SUCH_TABLE') return null;
+      throw err;
+    }
+  }
+
+  /** The uploader, Finance management or the Super Admin may remove an invoice. Returns the stored file path. */
+  async deleteInvoice(requestId, invoiceId, user) {
+    const [inv] = await query('SELECT * FROM proc_invoices WHERE id = ? AND request_id = ?', [invoiceId, requestId]);
+    if (!inv) throw new Error('Invoice not found');
+    const mayDelete = Number(inv.uploaded_by) === Number(user.id) || user.role === ROLES.ADMIN || isFinanceManager(user);
+    if (!mayDelete) throw new Error('Only the person who uploaded this invoice, Finance management or the Super Admin can remove it');
+    const [req] = await query('SELECT status FROM proc_requests WHERE id = ?', [requestId]);
+    await query('DELETE FROM proc_invoices WHERE id = ?', [invoiceId]);
+    await this._logEvent(
+      null, requestId, user, 'INVOICE_DELETED', req?.status || null, req?.status || null,
+      `Invoice${inv.invoice_number ? ` ${inv.invoice_number}` : ''} removed: "${inv.file_name}"`
+    );
+    return { file_path: inv.file_path };
+  }
+
+  // ============================================================
   // WORKFLOW V2 — department confirmation, send-backs, payment
   // ============================================================
 
@@ -1983,6 +2413,9 @@ class ProcurementService {
     if (!Object.values(RETURN_TO).includes(target)) {
       throw new Error('Say who should amend this request: the Procurement team or the requester');
     }
+    // The award (or the request) is about to change, so Finance's revised
+    // payment figures no longer apply; Finance revises them again if needed.
+    await this._clearPaymentLines(conn, req.id);
     const toProcurement = target === RETURN_TO.PROCUREMENT;
     const newStatus = toProcurement ? PROC_STATUS.RETURNED_TO_PROCUREMENT : PROC_STATUS.REJECTED;
 
@@ -2168,8 +2601,9 @@ class ProcurementService {
    */
   async _financeApproveV2(req, user, comments, popFiles, payment) {
     const requestId = req.id;
-    const award = await this.isHighValueRequest(requestId);
-    const payableCents = toCents(award.amount);
+    // What is paid: Finance's revised payment figures when it changed them,
+    // otherwise the award.
+    const payableCents = (await this._payableParts(requestId)).reduce((sum, p) => sum + p.cents, 0);
     if (payableCents <= 0) throw new Error('This request has no awarded amount to pay');
     const payNow = popFiles.length ? this._parsePayment({ ...payment, payment_mode: 'BATCH', amount: payment.amount || payableCents / 100 }, payableCents) : null;
 
@@ -2561,6 +2995,21 @@ class ProcurementService {
    */
   async _writeFloatItems(conn, floatId, req) {
     await conn.execute('DELETE FROM request_items WHERE request_id = ?', [floatId]);
+    // Finance revised what is paid: the requisition carries exactly those lines.
+    const paying = await this._paymentLines(req.id, conn);
+    if (paying.length) {
+      for (const l of paying) {
+        await conn.execute(
+          `INSERT INTO request_items
+             (request_id, item_description, category, quantity, unit_of_measure, unit_price, budget_line_id, notes, created_at, updated_at)
+           VALUES (?, ?, 'PROCUREMENT', ?, ?, ?, ?, ?, NOW(3), NOW(3))`,
+          [floatId, String(l.description).slice(0, 500), l.quantity, l.unit_of_measure || 'unit', l.unit_price, l.budget_line_id,
+           String(`Purchase request ${req.request_code}${l.request_item_id ? `, item #${l.request_item_id}` : ', additional charge'}`
+             + `${l.vendor_name ? `, supplier ${this._short(l.vendor_name, 80)}` : ''} — payment figures revised by Finance`).slice(0, 1000)]
+        );
+      }
+      return;
+    }
     const [items] = await conn.execute(
       'SELECT * FROM proc_request_items WHERE request_id = ? AND is_available = 1 ORDER BY id', [req.id]
     );
@@ -2715,7 +3164,7 @@ class ProcurementService {
     // shared over the items (requested quantity × quoted unit price was wrong
     // whenever a supplier quoted another quantity, a lot price or VAT).
     const centsByLine = new Map();
-    for (const p of await this._awardedItemParts(requestId, conn)) {
+    for (const p of await this._payableParts(requestId, conn)) {
       const id = Number(p.budgetLineId);
       if (id) centsByLine.set(id, (centsByLine.get(id) || 0) + p.cents);
     }
@@ -3546,6 +3995,7 @@ class ProcurementService {
 
   /** Record an award resolved by _resolveAward. Caller supplies the transaction. */
   async _applyAward(conn, requestId, award, user) {
+    await this._clearPaymentLines(conn, requestId);
     await conn.execute(
       'UPDATE proc_quotations SET is_selected=FALSE, awarded_amount=NULL, other_charges_awarded=NULL WHERE request_id=?',
       [requestId]

@@ -342,6 +342,11 @@ const PurchaseRequestList: React.FC = () => {
                           />
                         </Tooltip>
                       )}
+                      {Number((req as any).overpaid_amount || 0) > 0 && (
+                        <Tooltip title={`Finance is paying $${Number((req as any).overpaid_amount).toFixed(2)} more than the awarded quotation`}>
+                          <Chip label="OVERPAID" size="small" color="warning" sx={{ fontWeight: 700, height: 20, fontSize: '0.6rem' }} />
+                        </Tooltip>
+                      )}
                     </Stack>
                   </TableCell>
                   <TableCell>

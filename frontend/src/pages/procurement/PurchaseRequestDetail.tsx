@@ -86,6 +86,7 @@ import { ProcItemAward, ProcQuotation, ProcQuotationItem, ProcRequestItem, ProcV
 import VendorPicker from '../../components/procurement/VendorPicker';
 import VendorQuickDialog from '../../components/procurement/VendorQuickDialog';
 import { SupplierRatingPanel } from '../../components/procurement/SupplierRatings';
+import InvoicesPanel from '../../components/procurement/InvoicesPanel';
 import {
   AwardComparison, PaymentsPanel, ReturnToSelector, BudgetImpactPanel, fundsShort,
   FinanceApprovalNotice, ReservationNotice, PopDeadlineNotice, PopObligationsAlert
@@ -96,6 +97,8 @@ import { formatRoleLabel } from '../../utils/roleUtils';
 import { useGoBack } from '../../utils/navigationState';
 import { RequestDiscussion, CommentsDigest } from '../../components/common/RequestDiscussion';
 import * as XLSX from 'xlsx';
+
+const usdFmt = (v: number | string | null | undefined) => `$${Number(v || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
 // ─── Quotation line items ─────────────────────────────────────────────────────
 //
@@ -809,6 +812,7 @@ const PurchaseRequestDetail: React.FC = () => {
   const [returnTo, setReturnTo] = useState<ReturnTo | null>(null);
   // The Add Payment dialog lives in the Payments panel; the sidebar opens it too.
   const [addPaymentOpen, setAddPaymentOpen] = useState(false);
+  const [adjustPaymentOpen, setAdjustPaymentOpen] = useState(false);
   const [highValueDecisionVal, setHighValueDecisionVal] = useState<'APPROVED' | 'REJECTED'>('APPROVED');
   const [comments, setComments] = useState('');
   const [committeeDecisionVal, setCommitteeDecisionVal] = useState<'APPROVED' | 'REJECTED'>('APPROVED');
@@ -1789,6 +1793,14 @@ ${allCommitteeApproved ? `
         <PopObligationsAlert obligations={popObligations} currentId={request.id} />
       )}
       {v2 && <PopDeadlineNotice request={request} />}
+      {v2 && (Number(request.overpaid_amount || 0) > 0 || Number(request.over_invoice_amount || 0) > 0) && (
+        <Alert severity="warning" sx={{ mb: 3 }}>
+          <strong>Overpayment.</strong>{' '}
+          {Number(request.overpaid_amount || 0) > 0 && <>Finance is paying {usdFmt(request.overpaid_amount)} more than the awarded quotation ({usdFmt(request.selected_quotation_amount)}). </>}
+          {Number(request.over_invoice_amount || 0) > 0 && <>The amount to pay is {usdFmt(request.over_invoice_amount)} more than the invoices ({usdFmt(request.invoice_total)}). </>}
+          {request.payment_adjustment_reason && <>Reason: {request.payment_adjustment_reason}</>}
+        </Alert>
+      )}
       {v2 && <ReservationNotice reservation={request.reservation} until="payment" />}
 
       {noFunds && !['DRAFT', 'COMPLETED', 'REJECTED', 'CANCELLED'].includes(request.status) && (
@@ -2041,6 +2053,17 @@ ${allCommitteeApproved ? `
             )}
           </Paper>
 
+          {/* Supplier invoices — uploaded by the Procurement team or Finance */}
+          {request.status !== 'DRAFT' && (
+            <InvoicesPanel
+              request={request}
+              canUpload={(hasPermission('manage_quotations') || canProcFinance || hasRole('ADMIN')) && request.status !== 'CANCELLED'}
+              canRemoveAny={hasRole('ADMIN') || isFinanceManager()}
+              currentUserId={user?.id}
+              onChanged={invalidate}
+            />
+          )}
+
           {/* Workflow v2: payments (each with its proof) and the generated float requisition */}
           {v2 && (
             <PaymentsPanel
@@ -2052,6 +2075,9 @@ ${allCommitteeApproved ? `
               renderPop={renderPopActions}
               addOpen={addPaymentOpen}
               onAddOpenChange={setAddPaymentOpen}
+              canAdjust={canProcFinance && ['PENDING_FINAL_FINANCE', 'PENDING_PAYMENT'].includes(request.status)}
+              adjustOpen={adjustPaymentOpen}
+              onAdjustOpenChange={setAdjustPaymentOpen}
             />
           )}
 
@@ -2249,6 +2275,11 @@ ${allCommitteeApproved ? `
                 <Button fullWidth variant="contained" color="success" startIcon={<ApproveIcon />} disabled={noFunds || approvalsBlocked}
                   onClick={() => { setComments(''); setActionDialog('final_finance'); }}>
                   {v2 ? 'Approve for Payment' : 'Final Finance Approval'}
+                </Button>
+              )}
+              {v2 && canProcFinance && ['PENDING_FINAL_FINANCE', 'PENDING_PAYMENT'].includes(request.status) && (
+                <Button fullWidth variant="outlined" startIcon={<PaymentsIcon />} onClick={() => setAdjustPaymentOpen(true)}>
+                  {request.payment_adjusted ? 'Edit Amount to Pay' : 'Change Amount to Pay'}
                 </Button>
               )}
               {v2 && canRecordPayment && Number(request.outstanding_amount || 0) > 0 && (
@@ -2654,7 +2685,16 @@ ${allCommitteeApproved ? `
           )}
           {actionDialog === 'final_finance' && v2 && (
             <Box sx={{ mt: 1 }}>
-              <FinanceApprovalNotice payable={Number(request.selected_quotation_amount || 0)} />
+              <FinanceApprovalNotice payable={Number(request.amount_to_pay ?? request.selected_quotation_amount ?? 0)} />
+              {request.payment_adjusted && (
+                <Alert severity={Number(request.overpaid_amount || 0) > 0 ? 'warning' : 'info'} sx={{ mt: 1.5 }}>
+                  The amount was revised from the quotation ({usdFmt(request.selected_quotation_amount)}) to {usdFmt(request.amount_to_pay)}
+                  {Number(request.overpaid_amount || 0) > 0 ? ` — an overpayment of ${usdFmt(request.overpaid_amount)}` : ''}.
+                </Alert>
+              )}
+              <Button size="small" sx={{ mt: 1 }} onClick={() => { setActionDialog(null); setAdjustPaymentOpen(true); }}>
+                Paying a different amount? Change the amount to pay
+              </Button>
             </Box>
           )}
           {actionDialog === 'reject' && request.status === 'PENDING_PAYMENT' && (

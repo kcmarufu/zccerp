@@ -242,6 +242,13 @@ router.post('/procurement/requests/:id/supplier-ratings/:vendorId', authenticate
 router.get('/procurement/requests/:id/payments', authenticateToken, procurementController.getPaymentBatches.bind(procurementController));
 router.post('/procurement/requests/:id/payments', authenticateToken, uploadMultiple, handleUploadError, procurementController.recordPaymentBatch.bind(procurementController));
 router.post('/procurement/requests/:id/payments/:batchId/reverse', authenticateToken, procurementController.reversePaymentBatch.bind(procurementController));
+router.get('/procurement/requests/:id/payment-lines', authenticateToken, procurementController.getPaymentLinesDraft.bind(procurementController));
+router.put('/procurement/requests/:id/payment-lines', authenticateToken, procurementController.adjustPayment.bind(procurementController));
+router.delete('/procurement/requests/:id/payment-lines', authenticateToken, procurementController.resetPaymentAdjustment.bind(procurementController));
+router.get('/procurement/requests/:id/invoices', authenticateToken, procurementController.getInvoices.bind(procurementController));
+router.post('/procurement/requests/:id/invoices', authenticateToken, uploadSingle, handleUploadError, procurementController.uploadInvoice.bind(procurementController));
+router.get('/procurement/requests/:id/invoices/:invoiceId/download', authenticateToken, procurementController.downloadInvoice.bind(procurementController));
+router.delete('/procurement/requests/:id/invoices/:invoiceId', authenticateToken, procurementController.deleteInvoice.bind(procurementController));
 router.get('/procurement/requests/:id/pops', authenticateToken, procurementController.getProofOfPayments.bind(procurementController));
 router.post('/procurement/requests/:id/pops', authenticateToken, uploadMultiple, handleUploadError, procurementController.addProofOfPayment.bind(procurementController));
 router.get('/procurement/requests/:id/pops/:popId/download', authenticateToken, procurementController.downloadProofOfPayment.bind(procurementController));

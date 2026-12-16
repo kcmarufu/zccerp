@@ -12,7 +12,8 @@ import {
   ProcCommitteeReview,
   CreateProcRequestPayload,
   ApiResponse,
-  PopObligations
+  PopObligations,
+  ProcPaymentLine
 } from '../types';
 
 const BASE = '/procurement';
@@ -153,6 +154,62 @@ export const recordPaymentBatch = async (id: number | string, formData: FormData
     headers: { 'Content-Type': 'multipart/form-data' }
   });
   return res.data as { data: { outstanding_amount: number; completed: boolean }; message: string };
+};
+
+/** The lines Finance starts from when changing what is paid (current figures, or the award). */
+export const getPaymentLinesDraft = async (id: number | string): Promise<ProcPaymentLine[]> => {
+  const res = await api.get(`${BASE}/requests/${id}/payment-lines`);
+  return res.data.data || [];
+};
+
+/** Finance pays a different amount from the quotation: the requisition's items and total follow. */
+export const adjustPayment = async (id: number | string, lines: ProcPaymentLine[], reason: string) => {
+  const res = await api.put(`${BASE}/requests/${id}/payment-lines`, { lines, reason });
+  return res.data as { message: string; data: { payable_amount: number; overpaid_amount: number } };
+};
+
+/** Put the payment back to the awarded quotation. */
+export const resetPaymentAdjustment = async (id: number | string) => {
+  const res = await api.delete(`${BASE}/requests/${id}/payment-lines`);
+  return res.data as { message: string };
+};
+
+/** Upload a supplier invoice (Procurement or Finance). */
+export const uploadInvoice = async (
+  id: number | string, file: File,
+  details: { invoice_number?: string; invoice_date?: string; amount?: string; currency?: string; quotation_id?: number | ''; notes?: string }
+) => {
+  const formData = new FormData();
+  // Fields before the file: the server files it by attachment_type.
+  formData.append('attachment_type', 'INVOICE');
+  Object.entries(details).forEach(([k, v]) => { if (v !== undefined && v !== null && v !== '') formData.append(k, String(v)); });
+  formData.append('file', file);
+  const res = await api.post(`${BASE}/requests/${id}/invoices`, formData, { headers: { 'Content-Type': 'multipart/form-data' } });
+  return res.data as { message: string };
+};
+
+export const deleteInvoice = async (id: number | string, invoiceId: number) => {
+  const res = await api.delete(`${BASE}/requests/${id}/invoices/${invoiceId}`);
+  return res.data as { message: string };
+};
+
+export const downloadInvoice = async (id: number | string, invoiceId: number, fileName?: string): Promise<void> => {
+  const res = await api.get(`${BASE}/requests/${id}/invoices/${invoiceId}/download`, { responseType: 'blob' });
+  const contentType = (res.headers['content-type'] as string | undefined) || '';
+  if (contentType.includes('application/json')) {
+    const text = await (res.data as Blob).text();
+    let msg = 'Failed to download the invoice';
+    try { msg = JSON.parse(text)?.error || msg; } catch { /* ignore */ }
+    throw new Error(msg);
+  }
+  const url = window.URL.createObjectURL(new Blob([res.data], { type: contentType || 'application/octet-stream' }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.setAttribute('download', fileName || 'invoice');
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.URL.revokeObjectURL(url);
 };
 
 /** Finance reverses one payment batch; its amount goes back to the budget. */

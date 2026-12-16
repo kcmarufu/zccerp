@@ -22,7 +22,10 @@ import {
 import { useNavigate } from 'react-router-dom';
 import { toast } from 'react-toastify';
 import { BudgetReservation, PopObligations, ProcPaymentBatch, ProcRequest } from '../../types';
-import { addProofOfPayments, recordPaymentBatch, reversePaymentBatch, ReturnTo, ProofOfPayment } from '../../services/procurementService';
+import {
+  addProofOfPayments, recordPaymentBatch, reversePaymentBatch, resetPaymentAdjustment, ReturnTo, ProofOfPayment
+} from '../../services/procurementService';
+import PaymentAdjustDialog from './PaymentAdjustDialog';
 import { formatDate } from '../../utils/datetime';
 
 const money = (v: number | string | null | undefined) =>
@@ -468,7 +471,13 @@ export const PaymentsPanel: React.FC<{
   /** Lets the page open the Add Payment dialog from its own buttons. */
   addOpen?: boolean;
   onAddOpenChange?: (open: boolean) => void;
-}> = ({ request, canRecord, canReverse = false, onChanged, pops = [], renderPop, addOpen, onAddOpenChange }) => {
+  /** Finance may change what is paid (more or less than the quotation) while approving or paying. */
+  canAdjust?: boolean;
+  /** Lets the page open the Change Amount dialog from its own buttons. */
+  adjustOpen?: boolean;
+  onAdjustOpenChange?: (open: boolean) => void;
+}> = ({ request, canRecord, canReverse = false, onChanged, pops = [], renderPop, addOpen, onAddOpenChange,
+  canAdjust = false, adjustOpen, onAdjustOpenChange }) => {
   const navigate = useNavigate();
   const [ownOpen, setOwnOpen] = useState(false);
   const open = addOpen ?? ownOpen;
@@ -481,10 +490,19 @@ export const PaymentsPanel: React.FC<{
   const [reversing, setReversing] = useState<ProcPaymentBatch | null>(null);
   const [reverseReason, setReverseReason] = useState('');
   const [attachingTo, setAttachingTo] = useState<number | null>(null);
+  const [ownAdjustOpen, setOwnAdjustOpen] = useState(false);
+  const adjusting = adjustOpen ?? ownAdjustOpen;
+  const setAdjusting = (v: boolean) => (onAdjustOpenChange ? onAdjustOpenChange(v) : setOwnAdjustOpen(v));
+  const [resetting, setResetting] = useState(false);
 
   const batches = request.payment_batches || [];
-  // Before Finance approves, the amount to pay is the award.
-  const payable = Number(request.payable_amount ?? request.selected_quotation_amount ?? 0);
+  // Before Finance approves, the amount to pay is the award — or Finance's
+  // revised figures when it has changed them.
+  const payable = Number(request.payable_amount ?? request.amount_to_pay ?? request.selected_quotation_amount ?? 0);
+  const quoted = Number(request.selected_quotation_amount || 0);
+  const overpaid = Number(request.overpaid_amount || 0);
+  const overInvoice = Number(request.over_invoice_amount || 0);
+  const paymentLines = request.payment_lines || [];
   const paid = Number(request.paid_amount || 0);
   const float = request.float_request;
   const knownBanks = Array.from(new Set(batches.map(b => b.bank_name).filter(Boolean) as string[]));
@@ -561,6 +579,19 @@ export const PaymentsPanel: React.FC<{
   };
 
   const canAdd = canRecord && outstanding > 0;
+
+  const resetToAward = async () => {
+    setResetting(true);
+    try {
+      const res = await resetPaymentAdjustment(request.id);
+      toast.success(res.message || 'Payment put back to the awarded amount');
+      onChanged();
+    } catch (e: any) {
+      toast.error(e?.response?.data?.error || 'Could not put the payment back to the award');
+    } finally {
+      setResetting(false);
+    }
+  };
   const tile = (label: string, value: React.ReactNode, color?: string) => (
     <Box sx={{ flex: 1, minWidth: 120, p: 1.5, borderRadius: 1.5, bgcolor: 'action.hover' }}>
       <Typography variant="caption" color="text.secondary" display="block">{label}</Typography>
@@ -591,13 +622,81 @@ export const PaymentsPanel: React.FC<{
       <Divider sx={{ my: 2 }} />
 
       <Box display="flex" gap={1.5} flexWrap="wrap" mb={1.5}>
-        {tile(request.payable_amount != null ? 'Approved for payment' : 'Awarded — awaiting Finance', money(payable))}
+        {request.payment_adjusted && tile('Awarded quotation', money(quoted))}
+        {tile(
+          request.payable_amount != null
+            ? (request.payment_adjusted ? 'Approved for payment (revised)' : 'Approved for payment')
+            : (request.payment_adjusted ? 'To pay (revised) — awaiting Finance' : 'Awarded — awaiting Finance'),
+          money(payable), overpaid > 0 ? 'error.main' : undefined
+        )}
         {tile('Paid', money(paid), 'success.main')}
         {tile('Outstanding', money(outstanding), outstanding > 0 ? 'warning.main' : undefined)}
       </Box>
       {payable > 0 && (
         <LinearProgress variant="determinate" value={Math.min(100, (paid / payable) * 100)} sx={{ mb: 2, height: 8, borderRadius: 4 }} />
       )}
+
+      {(overpaid > 0 || overInvoice > 0) && (
+        <Alert severity="warning" sx={{ mb: 2 }}>
+          <AlertTitle sx={{ mb: 0.25 }}>Overpayment</AlertTitle>
+          {overpaid > 0 && <>{money(overpaid)} more than the awarded quotation ({money(quoted)}). </>}
+          {overInvoice > 0 && <>{money(overInvoice)} more than the invoices ({money(request.invoice_total)}). </>}
+        </Alert>
+      )}
+
+      {request.payment_adjusted && (
+        <Box sx={{ mb: 2, p: 1.5, borderRadius: 1.5, border: '1px solid', borderColor: 'divider' }}>
+          <Typography variant="subtitle2">
+            Payment figures revised by {request.payment_adjusted_by_name || 'Finance'}
+            {request.payment_adjusted_at ? ` on ${formatDate(request.payment_adjusted_at)}` : ''}
+          </Typography>
+          {request.payment_adjustment_reason && (
+            <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>{request.payment_adjustment_reason}</Typography>
+          )}
+          <TableContainer>
+            <Table size="small">
+              <TableHead>
+                <TableRow>
+                  <TableCell>Paid for</TableCell>
+                  <TableCell align="right">Qty</TableCell>
+                  <TableCell align="right">Unit price</TableCell>
+                  <TableCell align="right">Total</TableCell>
+                  <TableCell>Budget line</TableCell>
+                </TableRow>
+              </TableHead>
+              <TableBody>
+                {paymentLines.map((l, i) => (
+                  <TableRow key={l.id ?? i}>
+                    <TableCell>
+                      {l.description}
+                      {!l.request_item_id && <Chip size="small" variant="outlined" label="Additional charge" sx={{ ml: 1, height: 20 }} />}
+                    </TableCell>
+                    <TableCell align="right">{Number(l.quantity)} {l.unit_of_measure || ''}</TableCell>
+                    <TableCell align="right">{money(l.unit_price)}</TableCell>
+                    <TableCell align="right" sx={{ fontWeight: 600 }}>{money(l.line_total)}</TableCell>
+                    <TableCell>{l.budget_code || '—'}</TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </TableContainer>
+        </Box>
+      )}
+
+      {canAdjust && (
+        <Box display="flex" gap={1} flexWrap="wrap" mb={2}>
+          <Button size="small" variant="outlined" onClick={() => setAdjusting(true)}>
+            {request.payment_adjusted ? 'Edit Amount to Pay' : 'Change Amount to Pay'}
+          </Button>
+          {request.payment_adjusted && (
+            <Button size="small" color="inherit" onClick={resetToAward} disabled={resetting}
+              startIcon={resetting ? <CircularProgress size={14} /> : undefined}>
+              Put back to the quotation ({money(quoted)})
+            </Button>
+          )}
+        </Box>
+      )}
+      <PaymentAdjustDialog open={adjusting} request={request} onClose={() => setAdjusting(false)} onSaved={onChanged} />
 
       {batches.length === 0 ? (
         <Box sx={{ py: 3, textAlign: 'center', border: '1px dashed', borderColor: 'divider', borderRadius: 1.5 }}>
@@ -756,6 +855,13 @@ export const PaymentsPanel: React.FC<{
             The amount is deducted from the budget lines straight away. Paying the full balance completes the request and
             closes its payment requisition.
           </Typography>
+          {canAdjust && (
+            <Alert severity="info" sx={{ mt: 1.5 }}
+              action={<Button size="small" onClick={() => { setOpen(false); setAdjusting(true); }}>Change amount</Button>}>
+              Paying more (or less) than {money(payable)}? Change the amount to pay first, so the payment requisition
+              shows the right items and figures.
+            </Alert>
+          )}
         </DialogContent>
         <DialogActions>
           <Button onClick={() => setOpen(false)} disabled={saving}>Cancel</Button>

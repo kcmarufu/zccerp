@@ -792,6 +792,11 @@ const ProcurementApprovalsPage: React.FC = () => {
                                 <Chip label="HIGH VALUE" size="small" color="error" sx={{ height: 18, fontSize: '0.6rem', fontWeight: 700 }} />
                               </Tooltip>
                             )}
+                            {Number((req as any).overpaid_amount || 0) > 0 && (
+                              <Tooltip title={`Finance is paying $${Number((req as any).overpaid_amount).toFixed(2)} more than the awarded quotation`}>
+                                <Chip label="OVERPAID" size="small" color="warning" sx={{ fontWeight: 700, height: 18, fontSize: '0.6rem' }} />
+                              </Tooltip>
+                            )}
                           </Box>
                           <Typography variant="caption" color="text.secondary" display="block" noWrap title={req.title}>
                             {req.title}
