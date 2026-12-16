@@ -20,6 +20,11 @@ import { adjustPayment, getPaymentLinesDraft } from '../../services/procurementS
 const money = (v: number | string | null | undefined) =>
   `$${Number(v || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 const cents = (v: number) => Math.round(v * 100);
+/** The server's message; a 404 means the server is running code from before this feature. */
+export const serverError = (e: any, fallback: string) =>
+  e?.response?.status === 404 && /endpoint not found/i.test(e?.response?.data?.error || '')
+    ? 'The server has not been updated for this feature yet - restart / update the backend and try again'
+    : (e?.response?.data?.error || fallback);
 const lineCents = (l: ProcPaymentLine) =>
   Math.round((cents(Number(l.quantity) || 0) * cents(Number(l.unit_price) || 0)) / 100);
 
@@ -53,7 +58,7 @@ const PaymentAdjustDialog: React.FC<Props> = ({ open, request, onClose, onSaved 
     setLoading(true);
     getPaymentLinesDraft(request.id)
       .then(setLines)
-      .catch((e: any) => toast.error(e?.response?.data?.error || 'Could not load the payment lines'))
+      .catch((e: any) => toast.error(serverError(e, 'Could not load the payment lines')))
       .finally(() => setLoading(false));
   }, [open, request.id, request.payment_adjusted, request.payment_adjustment_reason]);
 
@@ -98,7 +103,7 @@ const PaymentAdjustDialog: React.FC<Props> = ({ open, request, onClose, onSaved 
       onSaved();
       onClose();
     } catch (e: any) {
-      toast.error(e?.response?.data?.error || 'Could not save the payment figures');
+      toast.error(serverError(e, 'Could not save the payment figures'));
     } finally {
       setSaving(false);
     }

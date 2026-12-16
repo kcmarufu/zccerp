@@ -1279,6 +1279,8 @@ class ProcurementService {
           prefix + changes.join('; ')
         );
       }
+      // The payment requisition follows the request (title, justification, items).
+      await this._refreshFloatTrail(conn, existing);
 
       return { success: true, amended: changes.length > 0 };
     }).then((result) => {
@@ -1430,6 +1432,7 @@ class ProcurementService {
           comment || (isResubmission ? 'Request resubmitted after revision' : 'Request submitted for approval')
         ]
       );
+      await this._refreshFloatTrail(conn, existing);
       return { success: true, status: targetStatus, _notif: { requestCode: existing.request_code, requesterId: user.id, deptId: existing.department_id, routingDeptId: routingDepartmentId, targetStatus } };
     }).then(result => {
       if (result._notif) {
@@ -2959,8 +2962,7 @@ class ProcurementService {
    */
   async _generateFloat(conn, req, user, payable, status = 'APPROVED') {
     const code = await generateRequestCode(conn, req.donor_id, req.project_id);
-    const justification =
-      `Payment requisition generated automatically through procurement from purchase request ${req.request_code} — ${req.title}\n\n${req.justification || ''}`.trim();
+    const justification = this._floatJustification(req);
 
     const [ins] = await conn.execute(
       `INSERT INTO requests
@@ -3048,9 +3050,9 @@ class ProcurementService {
         let unitPrice = share ? Number(share.unit_price)
           : (it.actual_unit_price != null ? Number(it.actual_unit_price) : Number(it.estimated_unit_price || 0));
         let unit = it.unit_of_measure || 'unit';
-        let description = it.item_description;
+        let description = this._floatItemDescription(it);
         if (toCents(quantity * unitPrice) !== p.rawCents) {
-          description = `${it.item_description} (${quantity} ${unit})`;
+          description = `${this._floatItemDescription(it)} (${quantity} ${unit})`;
           quantity = 1; unit = 'lot'; unitPrice = p.rawCents / 100;
         }
         await insert(description, quantity, unit, unitPrice, it.budget_line_id,
@@ -3132,7 +3134,70 @@ class ProcurementService {
   /** Keep the float's copy of the trail current after a PR event (send-back, recall). */
   async _refreshFloatTrail(conn, req) {
     const [rows] = await conn.execute('SELECT id FROM requests WHERE source_proc_request_id = ?', [req.id]);
-    if (rows.length) await this._copyTrailToFloat(conn, rows[0].id, req);
+    if (!rows.length) return;
+    await this._refreshFloatContent(conn, req.id, rows[0].id);
+    await this._copyTrailToFloat(conn, rows[0].id, req);
+  }
+
+  /** The requisition's justification, built from the purchase request's current title and justification. */
+  _floatJustification(pr) {
+    return `Payment requisition generated automatically through procurement from purchase request ${pr.request_code} — ${pr.title}\n\n${pr.justification || ''}`.trim();
+  }
+
+  /** A requisition line's description: the item and, when given, its specifications. */
+  _floatItemDescription(it) {
+    const name = String(it.item_description || '').trim();
+    const spec = String(it.specifications || '').replace(/\s+/g, ' ').trim();
+    return (spec && !name.toLowerCase().includes(spec.toLowerCase()) ? `${name} — ${spec}` : name).slice(0, 500);
+  }
+
+  /**
+   * The purchase request is the truth: whenever it changes (edited, rejected,
+   * resubmitted, sent back, re-awarded, its payment figures revised), its
+   * payment requisition is brought into line — the justification and title,
+   * partner, project and priority, and, while nothing has been paid, the items,
+   * quantities, prices and total. The requisition keeps its own reference
+   * number and status. Once a payment has been made the items and total stay
+   * as paid (the budget was charged in those proportions); only the text follows.
+   */
+  async _refreshFloatContent(conn, prId, floatId) {
+    const [prs] = await conn.execute(
+      'SELECT id, request_code, title, justification, priority, donor_id, project_id, department_id, routing_department_id FROM proc_requests WHERE id = ?',
+      [prId]
+    );
+    const pr = prs[0];
+    if (!pr) return;
+    const [floats] = await conn.execute('SELECT id, status, total_amount, justification FROM requests WHERE id = ?', [floatId]);
+    const float = floats[0];
+    if (!float) return;
+
+    await conn.execute(
+      `UPDATE requests
+          SET justification = ?, priority = ?, donor_id = ?, project_id = ?, routing_department_id = ?, updated_at = NOW(3)
+        WHERE id = ?`,
+      [this._floatJustification(pr), pr.priority || 'MEDIUM', pr.donor_id, pr.project_id, pr.routing_department_id || null, floatId]
+    );
+
+    if (float.status === 'RECONCILED') return;
+    const [paid] = await conn.execute(
+      'SELECT COUNT(*) AS n FROM proc_payment_batches WHERE request_id = ? AND reversed_at IS NULL', [prId]
+    );
+    if (Number(paid[0].n) > 0) return;
+
+    // Items and total as they stand: Finance's payment figures, or the award.
+    const parts = await this._payableParts(prId, conn);
+    const totalCents = parts.reduce((sum, p) => sum + p.cents, 0);
+    if (totalCents <= 0) return; // no award at the moment (back with Procurement) — keep the last figures
+    try {
+      await this._writeFloatItems(conn, floatId, pr);
+    } catch (err) {
+      // An item without a budget line etc. — the request cannot be paid as it
+      // stands, and the approval checks say so; keep the requisition's lines.
+      return;
+    }
+    await conn.execute(
+      'UPDATE requests SET total_amount = ?, version = version + 1 WHERE id = ?', [totalCents / 100, floatId]
+    );
   }
 
   // ============================================================

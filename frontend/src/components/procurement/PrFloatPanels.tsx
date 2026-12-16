@@ -25,7 +25,7 @@ import { BudgetReservation, PopObligations, ProcPaymentBatch, ProcRequest } from
 import {
   addProofOfPayments, recordPaymentBatch, reversePaymentBatch, resetPaymentAdjustment, ReturnTo, ProofOfPayment
 } from '../../services/procurementService';
-import PaymentAdjustDialog from './PaymentAdjustDialog';
+import PaymentAdjustDialog, { serverError } from './PaymentAdjustDialog';
 import { formatDate } from '../../utils/datetime';
 
 const money = (v: number | string | null | undefined) =>
@@ -558,7 +558,7 @@ export const PaymentsPanel: React.FC<{
       setOpen(false);
       onChanged();
     } catch (e: any) {
-      toast.error(e?.response?.data?.error || 'Could not record the payment');
+      toast.error(serverError(e, 'Could not record the payment'));
     } finally {
       setSaving(false);
     }
@@ -587,7 +587,7 @@ export const PaymentsPanel: React.FC<{
       toast.success(res.message || 'Payment put back to the awarded amount');
       onChanged();
     } catch (e: any) {
-      toast.error(e?.response?.data?.error || 'Could not put the payment back to the award');
+      toast.error(serverError(e, 'Could not put the payment back to the award'));
     } finally {
       setResetting(false);
     }
